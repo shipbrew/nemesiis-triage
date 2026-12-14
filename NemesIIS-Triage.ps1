@@ -236,7 +236,7 @@ function Get-Http2Http3Exposure {
     }
 }
 
-function New-AspNetMachineKeySnippet {
+function Get-AspNetMachineKeySnippet {
     <#
     .SYNOPSIS
         Generates a cryptographically secure ASP.NET <machineKey> XML snippet (HMACSHA256 + AES)
@@ -2222,7 +2222,7 @@ $btnGenKey.Add_Click({
     $txtKey.Font = New-Object System.Drawing.Font('Consolas', 9.5)
     $txtKey.Location = New-Object System.Drawing.Point(16, 78)
     $txtKey.Size = New-Object System.Drawing.Size(650, 108)
-    $txtKey.Text = New-AspNetMachineKeySnippet
+    $txtKey.Text = Get-AspNetMachineKeySnippet
 
     $bCopyKey = New-Object System.Windows.Forms.Button
     $bCopyKey.Text = 'Copy XML Snippet'
@@ -2238,7 +2238,7 @@ $btnGenKey.Add_Click({
     $bRegen.Size = New-Object System.Drawing.Size(110, 30)
     $bRegen.Location = New-Object System.Drawing.Point(170, 200)
     $bRegen.Add_Click({
-        $txtKey.Text = New-AspNetMachineKeySnippet
+        $txtKey.Text = Get-AspNetMachineKeySnippet
         $bCopyKey.Text = 'Copy XML Snippet'
     })
 
