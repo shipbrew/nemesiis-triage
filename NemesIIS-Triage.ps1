@@ -43,7 +43,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.2.0'
+$ToolVersion = '1.2.1'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
@@ -59,7 +59,7 @@ $IoCConfig = [ordered]@{
     TempExactFilenames   = @('svc.exe', 'winsvc.exe', 'p.ps1', 's.b64')
     TempPrefixRegex      = '^o_'
     SuspiciousTasks      = @('WinComponent', 'WinUpdate', 'WinWatchdog')
-    LogExploitPatterns   = @('NEMESIIS', '%E2%80%9C', '%E2%80%9D', '%E2%80%A8')
+    LogExploitPatterns   = @('NEMESIIS', '%E2%80%9C', '%E2%80%9D', '%E2%80%A8', '%25E2%2580%259C', '%25E2%2580%259D', '%25E2%2580%25A8')
     SuspiciousW3wpChilds = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'certutil.exe', 'bitsadmin.exe', 'rundll32.exe')
 }
 
@@ -166,6 +166,26 @@ function Get-DotNetVersionInfo {
         $result.VersionText = 'Not installed / unreadable'
     }
     return [PSCustomObject]$result
+}
+
+function Get-SystemWebDllVersion {
+    $dllPaths = @(
+        "$env:SystemRoot\Microsoft.NET\Framework\v2.0.50727\System.Web.dll",
+        "$env:SystemRoot\Microsoft.NET\Framework64\v2.0.50727\System.Web.dll",
+        "$env:SystemRoot\Microsoft.NET\Framework\v4.0.30319\System.Web.dll",
+        "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll"
+    )
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $dllPaths) {
+        if (Test-Path $p) {
+            try {
+                $ver = (Get-Item -Path $p -ErrorAction Stop).VersionInfo.FileVersion
+                $short = $p -replace [regex]::Escape("$env:SystemRoot\Microsoft.NET\"), ''
+                $found.Add("$short -> $ver")
+            } catch { $null = $_ }
+        }
+    }
+    return @($found)
 }
 
 function Get-ServerVersionCategory {
@@ -574,6 +594,7 @@ function Get-DemoAuditResult {
         W3SVCStatus     = 'Running'
         W3SVCStartMode  = 'Automatic'
         IISInstalled    = $true
+        AspNetFeatures  = 'Web-Asp-Net45'
         HostIoCCount    = 2
         HostIoCSummary  = 'IIS Web Folders (1 simulated .aspx); w3wp.exe History (1 simulated Sysmon hit)'
         LogMatchCount   = 1
@@ -657,23 +678,45 @@ function Invoke-NemesIISTriage {
     }
     $iisInstalled = ($w3svcStatus -eq 'Running' -or $w3svcStatus -eq 'Stopped')
 
+    # Classic ASP.NET IIS features (Windows Server) & System.Web.dll binary version evidence
+    $aspNetFeatText = 'N/A'
+    if ($iisInstalled) {
+        if (Get-Command -Name 'Get-WindowsFeature' -ErrorAction SilentlyContinue) {
+            try {
+                $feats = @(Get-WindowsFeature -Name 'Web-Asp-Net*' -ErrorAction Stop | Where-Object { $_.Installed -eq $true })
+                $aspNetFeatText = if ($feats.Count -gt 0) { ($feats.Name -join ', ') } else { 'None installed' }
+            } catch {
+                $null = $_
+                $aspNetFeatText = 'Check unavailable'
+            }
+        } else {
+            $aspNetFeatText = 'Get-WindowsFeature unavailable (non-Server or missing module)'
+        }
+    }
+    $sysWebDlls = Get-SystemWebDllVersion
+
+    $osDetails = @(
+        "Hostname: $hostname",
+        "IPv4: $ipText",
+        "OS: $osVersion",
+        "Server Category: $serverCat",
+        ".NET Framework: $($dotNetInfo.VersionText)",
+        "Last Boot: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' })",
+        "Running as Administrator: $isAdmin"
+    )
+    if ($sysWebDlls.Count -gt 0) {
+        $osDetails += ($sysWebDlls | ForEach-Object { "System.Web.dll: $_" })
+    }
+
     Add-Check -Step 'Step 1' -Name 'Server & OS Info' -Status $(if ($serverCat -eq 'Server 2012 or below') { 'WARN' } else { 'INFO' }) `
         -Summary "$hostname | $ipText | $serverCat (Build $osBuild) | .NET $($dotNetInfo.VersionText)" `
-        -Details @(
-            "Hostname: $hostname",
-            "IPv4: $ipText",
-            "OS: $osVersion",
-            "Server Category: $serverCat",
-            ".NET Framework: $($dotNetInfo.VersionText)",
-            "Last Boot: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' })",
-            "Running as Administrator: $isAdmin"
-        )
+        -Details $osDetails
 
-    Add-Check -Step 'Step 1' -Name 'IIS Service (W3SVC)' -Status $(if ($iisInstalled) { 'WARN' } else { 'PASS' }) `
-        -Summary "Status: $w3svcStatus (StartMode: $w3svcStart)" `
+    Add-Check -Step 'Step 1' -Name 'IIS & ASP.NET (W3SVC)' -Status $(if ($iisInstalled) { 'WARN' } else { 'PASS' }) `
+        -Summary "W3SVC: $w3svcStatus ($w3svcStart) | ASP.NET Features: $aspNetFeatText" `
         -Details @(
             if ($iisInstalled) {
-                'IIS is installed (treat Stopped the same as Running). Executing full compromise triage before patching.'
+                "IIS is installed (treat Stopped the same as Running). Classic ASP.NET features: $aspNetFeatText."
             } else {
                 'W3SVC not listed. Compromise triage skipped; patching is still recommended because the vulnerable .NET component exists on Windows.'
             }
@@ -989,6 +1032,7 @@ function Invoke-NemesIISTriage {
         W3SVCStatus     = $w3svcStatus
         W3SVCStartMode  = $w3svcStart
         IISInstalled    = $iisInstalled
+        AspNetFeatures  = $aspNetFeatText
         HostIoCCount    = $hostIoCFounds.Count
         HostIoCSummary  = ($hostIoCFounds -join '; ')
         LogMatchCount   = $logMatchCount
@@ -1129,6 +1173,7 @@ function Export-TriageReports {
         OSVersion       = Protect-CsvCell $Result.OSVersion
         DotNetVersion   = Protect-CsvCell $Result.DotNetVersion
         W3SVCStatus     = Protect-CsvCell $Result.W3SVCStatus
+        AspNetFeatures  = Protect-CsvCell $Result.AspNetFeatures
         OverallStatus   = Protect-CsvCell $Result.OverallStatus
         HostIoCCount    = $Result.HostIoCCount
         HostIoCSummary  = Protect-CsvCell $Result.HostIoCSummary
@@ -1560,7 +1605,7 @@ $runScanAction = {
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $exportFuncs = @(
         'Test-IsAdministrator', 'ConvertTo-HtmlSafe', 'Protect-CsvCell', 'Read-XmlSafe',
-        'Get-DotNetVersionInfo', 'Get-ServerVersionCategory', 'Get-RequiredKBs', 'Get-InstalledKBMap',
+        'Get-DotNetVersionInfo', 'Get-SystemWebDllVersion', 'Get-ServerVersionCategory', 'Get-RequiredKBs', 'Get-InstalledKBMap',
         'Test-PendingReboot', 'Get-IISDirectories', 'Search-LogsForPatterns', 'Find-HistoricalW3wpSpawns',
         'Find-StaticAspNetMachineKeys', 'Get-DemoAuditResult', 'Invoke-NemesIISTriage', 'Export-TriageReports'
     )

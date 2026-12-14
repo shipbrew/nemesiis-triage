@@ -86,13 +86,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NemesIIS-Triage.ps1 -N
 
 | Phase | Check | What It Inspects |
 | :--- | :--- | :--- |
-| **Step 1** | **Host & OS Inventory** | Hostname, IPv4, OS Caption/Build, `.NET Framework` Release, Last Boot Time |
-| **Step 1** | **IIS Service (`W3SVC`)** | Status (`Running` / `Stopped` / `Not listed`) & StartMode (treats `Stopped` as at-risk) |
+| **Step 1** | **Host & OS Inventory** | Hostname, IPv4, OS Caption/Build, `.NET Framework` Release, **`System.Web.dll` FileVersion** (32/64-bit v2 & v4), Last Boot Time |
+| **Step 1** | **IIS & ASP.NET (`W3SVC`)** | Status (`Running` / `Stopped` / `Not listed`), StartMode, and installed **Classic ASP.NET Windows Features (`Web-Asp-Net*`)** |
 | **Step 2** | **Defender History** | `Get-MpThreatDetection` + Defender Operational Event Log (`1006, 1007, 1116, 1117`) since `2026-12-02` |
 | **Step 2** | **IIS Web Folders** | Dynamically reads `applicationHost.config` + `C:\inetpub\wwwroot` for `.aspx`, `.ashx`, `.asmx` created/modified since `2026-12-08` |
 | **Step 2** | **Temp / ProgramData / Public** | `C:\Windows\Temp`, `C:\ProgramData`, and `C:\Users\Public` (top-level + 1 level deep) for `svc.exe`, `winsvc.exe`, `p.ps1`, `s.b64`, and `o_*` files |
 | **Step 2** | **Scheduled Tasks** | Tasks matching `WinComponent`, `WinUpdate`, `WinWatchdog` |
-| **Step 2** | **IIS & HTTPERR Logs** | Streaming read-shared scan of all IIS & `HTTPERR` `*.log` files for `NEMESIIS`, `%E2%80%9C`, `%E2%80%9D`, `%E2%80%A8` (distinguishes exploit *attempts* from confirmed host compromise) |
+| **Step 2** | **IIS & HTTPERR Logs** | Streaming read-shared scan of all IIS & `HTTPERR` `*.log` files for `NEMESIIS`, `%E2%80%9C`, `%E2%80%9D`, `%E2%80%A8` plus double-URL-encoded `%25E2%2580%25*` variants |
 | **Step 2** | **`w3wp.exe` Children (Live + 4688/Sysmon)** | Active processes **plus** historical Security Event ID `4688` & Sysmon Event ID `1` spawns of `cmd.exe`, `powershell.exe`, `pwsh.exe`, `certutil.exe`, `bitsadmin.exe`, `rundll32.exe` |
 | **Step 2** | **ASP.NET `machineKey`** | XXE-safe scan of `machine.config` & site `web.config` for static `validationKey`/`decryptionKey` (rotation advisory; never prints secrets) |
 | **Step 3** | **Dual-CVE Patch Check** | Verifies required Dec 8 `.NET` KB + Dec 10 Windows OOB KB for the exact OS + `.NET` version |
