@@ -598,9 +598,12 @@ function Get-DemoAuditResult {
 #region Core Audit Engine
 
 function Invoke-NemesIISTriage {
-    param([scriptblock]$ProgressCallback)
+    param(
+        [scriptblock]$ProgressCallback,
+        [switch]$DemoMode
+    )
 
-    if ($Demo) {
+    if ($DemoMode) {
         return Get-DemoAuditResult -ProgressCallback $ProgressCallback
     }
 
@@ -1156,7 +1159,7 @@ function Export-TriageReports {
 #region Execution Entrypoint (Headless CLI or WinForms GUI)
 
 if ($Headless) {
-    $res = Invoke-NemesIISTriage -ProgressCallback { param($p, $m) Write-Host "[$p%] $m" }
+    $res = Invoke-NemesIISTriage -ProgressCallback { param($p, $m) Write-Host "[$p%] $m" } -DemoMode:$Demo
     $out = Export-TriageReports -Result $res -TargetDir $OutputDir
     Write-Host "`n=== OVERALL: $($res.OverallStatus) ==="
     Write-Host $res.OverallBanner
@@ -1326,7 +1329,7 @@ $runScanAction = {
     }
 
     try {
-        $script:LatestResult = Invoke-NemesIISTriage -ProgressCallback $cb
+        $script:LatestResult = Invoke-NemesIISTriage -ProgressCallback $cb -DemoMode:$Demo
         $script:LatestOutput = Export-TriageReports -Result $script:LatestResult -TargetDir $OutputDir
 
         foreach ($c in $script:LatestResult.Checks) {
