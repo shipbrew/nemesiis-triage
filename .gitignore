@@ -1,5 +1,6 @@
 # Generated triage reports & local offline patch packages (never commit host data or binaries!)
 Reports/
+FleetReports/
 Patches/
 *.msu
 *.cab

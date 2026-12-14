@@ -16,7 +16,7 @@ jobs:
       - name: Verify PowerShell 5.1 syntax
         shell: powershell
         run: |
-          foreach ($file in @("$PWD\NemesIIS-Triage.ps1", "$PWD\Download-OfficialPatches.ps1")) {
+          foreach ($file in @("$PWD\NemesIIS-Triage.ps1", "$PWD\Download-OfficialPatches.ps1", "$PWD\Invoke-FleetTriage.ps1")) {
               $errors = $null
               [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errors) | Out-Null
               if ($errors.Count -gt 0) {
@@ -24,7 +24,7 @@ jobs:
                   exit 1
               }
           }
-          Write-Host "PowerShell 5.1 syntax check passed for all scripts."
+          Write-Host "PowerShell 5.1 syntax check passed for all 3 scripts."
 
       - name: Run PSScriptAnalyzer
         shell: powershell

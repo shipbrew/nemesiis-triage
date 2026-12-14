@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.4.4'
+$ToolVersion = '1.5.0'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
@@ -197,6 +197,63 @@ function Get-SystemWebDllVersion {
         }
     }
     return @($found)
+}
+
+function Get-Http2Http3Exposure {
+    <#
+    .SYNOPSIS
+        Read-only check for IIS2Bleed (CVE-2026-145705) http.sys HTTP/2 & HTTP/3 exposure.
+        By default on Server 2016+, HTTP/2 is enabled unless EnableHttp2Tls=0 and EnableHttp2Cleartext=0.
+        On Server 2022/2025, HTTP/3 can be enabled via EnableHttp3=1.
+    #>
+    $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters'
+    $http2Tls = $true
+    $http2Clr = $true
+    $http3    = $false
+
+    if (Test-Path $regPath) {
+        try {
+            $props = Get-ItemProperty -Path $regPath -ErrorAction Stop
+            if ($null -ne $props.PSObject.Properties['EnableHttp2Tls'] -and [int]$props.EnableHttp2Tls -eq 0) { $http2Tls = $false }
+            if ($null -ne $props.PSObject.Properties['EnableHttp2Cleartext'] -and [int]$props.EnableHttp2Cleartext -eq 0) { $http2Clr = $false }
+            if ($null -ne $props.PSObject.Properties['EnableHttp3'] -and [int]$props.EnableHttp3 -eq 1) { $http3 = $true }
+        } catch { $null = $_ }
+    }
+
+    $exposed = ($http2Tls -or $http2Clr -or $http3)
+    $protoList = @()
+    if ($http2Tls) { $protoList += 'HTTP/2 (TLS)' }
+    if ($http2Clr) { $protoList += 'HTTP/2 (Cleartext)' }
+    if ($http3)    { $protoList += 'HTTP/3 (QUIC)' }
+    $statusText = if ($protoList.Count -gt 0) { "Enabled: $($protoList -join ', ')" } else { 'HTTP/2 & HTTP/3 Disabled' }
+
+    return [PSCustomObject]@{
+        Exposed    = $exposed
+        Http2Tls   = $http2Tls
+        Http2Clr   = $http2Clr
+        Http3      = $http3
+        StatusText = $statusText
+    }
+}
+
+function New-AspNetMachineKeySnippet {
+    <#
+    .SYNOPSIS
+        Generates a cryptographically secure ASP.NET <machineKey> XML snippet (HMACSHA256 + AES)
+        using RNGCryptoServiceProvider. Strictly read-only — never modifies web.config.
+    #>
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try {
+        $valBytes = New-Object byte[] 64  # 128 hex chars for HMACSHA256
+        $decBytes = New-Object byte[] 32  # 64 hex chars for AES-256
+        $rng.GetBytes($valBytes)
+        $rng.GetBytes($decBytes)
+        $valHex = ([System.BitConverter]::ToString($valBytes) -replace '-', '')
+        $decHex = ([System.BitConverter]::ToString($decBytes) -replace '-', '')
+        return "<machineKey validationKey=`"$valHex`" decryptionKey=`"$decHex`" validation=`"HMACSHA256`" decryption=`"AES`" />"
+    } finally {
+        $rng.Dispose()
+    }
 }
 
 function Get-ServerVersionCategory {
@@ -667,6 +724,7 @@ function Get-DemoAuditResult {
     $checks = @(
         [PSCustomObject]@{ Step='Step 1'; Name='Server & OS Info'; Status='INFO'; Summary='WEB-PROD-01 (DEMO) | 10.20.30.45 | Server 2022 (Build 20348) | .NET 4.8.1'; Details=@('Simulated Windows Server 2022 Datacenter host for safe preview.', 'System.Web.dll: Framework64\v4.0.30319\System.Web.dll -> 4.8.9282.0') }
         [PSCustomObject]@{ Step='Step 1'; Name='IIS & ASP.NET (W3SVC)'; Status='WARN'; Summary='W3SVC: Running (Automatic) | ASP.NET Features: Web-Asp-Net45'; Details=@('IIS is active with Classic ASP.NET (Web-Asp-Net45). Full compromise triage executed.') }
+        [PSCustomObject]@{ Step='Step 1'; Name='IIS2Bleed (HTTP/2 & HTTP/3)'; Status='WARN'; Summary='Enabled: HTTP/2 (TLS), HTTP/2 (Cleartext) — exposed to CVE-2026-145705 until patched & rebooted'; Details=@('http.sys HTTP/2 or HTTP/3 is active. Apply Dec 2026 Windows update + reboot, or disable HTTP/2/3 as temporary mitigation.') }
         [PSCustomObject]@{ Step='Step 2'; Name='Defender History (>= 2 Dec)'; Status='PASS'; Summary='No Defender detections since 2 Dec 2026.'; Details=@() }
         [PSCustomObject]@{ Step='Step 2'; Name='Web Folders (>= 8 Dec)'; Status='ALERT'; Summary='FOUND 1 suspicious webshell/ransomware file(s)!'; Details=@('C:\inetpub\wwwroot\portal\health_check.aspx | Created=2026-12-11 03:14 | Size=1842B (SIMULATED)') }
         [PSCustomObject]@{ Step='Step 2'; Name='Temp / ProgramData / Public'; Status='PASS'; Summary='Clean (no FleetAgent/AVKiller/o_* drops or .sorry/.rox files found).'; Details=@() }
@@ -699,6 +757,7 @@ function Get-DemoAuditResult {
         W3SVCStartMode  = 'Automatic'
         IISInstalled    = $true
         AspNetFeatures  = 'Web-Asp-Net45'
+        Http2Http3      = 'Enabled: HTTP/2 (TLS), HTTP/2 (Cleartext)'
         HostIoCCount    = 2
         HostIoCSummary  = 'IIS Web Folders (1 simulated .aspx); w3wp.exe History (1 simulated Sysmon hit)'
         LogMatchCount   = 1
@@ -824,6 +883,14 @@ function Invoke-NemesIISTriage {
             } else {
                 'W3SVC not listed. Compromise triage skipped; patching is still recommended because the vulnerable .NET component exists on Windows.'
             }
+        )
+
+    $httpProto = Get-Http2Http3Exposure
+    Add-Check -Step 'Step 1' -Name 'IIS2Bleed (HTTP/2 & HTTP/3)' -Status $(if ($iisInstalled -and $httpProto.Exposed) { 'WARN' } else { 'PASS' }) `
+        -Summary $(if ($iisInstalled -and $httpProto.Exposed) { "$($httpProto.StatusText) — exposed to CVE-2026-145705 until patched & rebooted" } else { "$($httpProto.StatusText)" }) `
+        -Details @(
+            'IIS2Bleed (CVE-2026-145705) affects http.sys HTTP/2 & HTTP/3 and can leak ASP.NET machine keys from memory.',
+            "Registry HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters -> $($httpProto.StatusText)"
         )
 
     # --- STEP 2: Compromise & MachineKey Triage ---
@@ -1099,11 +1166,34 @@ function Invoke-NemesIISTriage {
             )
     }
 
-    Add-Check -Step 'Verify' -Name 'Restart & Pending Reboot' -Status $(if ($reboot.IsPending) { 'WARN' } else { 'PASS' }) `
-        -Summary $(if ($reboot.IsPending) { "Pending reboot detected: $($reboot.Reasons -join ', ')" } else { "No pending reboot. Last boot: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm') } else { 'Unknown' })" }) `
+    # Compare LastBootUpTime vs latest installed Dec 2026 KB date (detects "patched but not yet rebooted")
+    $latestPatchDate  = $null
+    foreach ($ikb in $installedTargetKBs) {
+        $dVal = $installed[$ikb]
+        if ($dVal -is [datetime]) {
+            if (-not $latestPatchDate -or $dVal -gt $latestPatchDate) { $latestPatchDate = $dVal }
+        }
+    }
+    $patchNeedsReboot = $false
+    if ($dotNetOk -and $winOk -and $lastBoot -and $latestPatchDate -and ($lastBoot.Date -lt $latestPatchDate.Date)) {
+        $patchNeedsReboot = $true
+    }
+
+    $rebootWarn = ($reboot.IsPending -or $patchNeedsReboot)
+    $rebootSummary = if ($patchNeedsReboot) {
+        "PATCH INSTALLED BUT NOT ACTIVE YET! Last boot ($($lastBoot.ToString('yyyy-MM-dd HH:mm'))) is BEFORE patch date ($($latestPatchDate.ToString('yyyy-MM-dd'))). Reboot required!"
+    } elseif ($reboot.IsPending) {
+        "Pending reboot detected: $($reboot.Reasons -join ', ')"
+    } else {
+        "No pending reboot. Last boot: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm') } else { 'Unknown' })"
+    }
+
+    Add-Check -Step 'Verify' -Name 'Restart & Pending Reboot' -Status $(if ($rebootWarn) { 'WARN' } else { 'PASS' }) `
+        -Summary $rebootSummary `
         -Details @(
             "Last Boot Time: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' })",
-            "Pending Reboot: $($reboot.IsPending)",
+            "Latest Dec 2026 Patch Date: $(if ($latestPatchDate) { $latestPatchDate.ToString('yyyy-MM-dd') } else { 'N/A' })",
+            "Pending Reboot Flag: $($reboot.IsPending)",
             $(if ($reboot.IsPending) { "Reasons: $($reboot.Reasons -join ', ')" } else { 'No pending reboot flags found.' })
         )
 
@@ -1119,7 +1209,7 @@ function Invoke-NemesIISTriage {
     } elseif (-not $reqKBs.Supported) {
         $overallStatus = 'MANUAL_VERIFY_OS'
         $overallBanner = "NON-SERVER OS ($serverCat) - Verify December 2026 patches manually."
-    } elseif ((-not $dotNetOk) -or (-not $winOk) -or $reboot.IsPending) {
+    } elseif ((-not $dotNetOk) -or (-not $winOk) -or $rebootWarn) {
         $overallStatus = 'ACTION_REQUIRED'
         $overallBanner = 'ACTION REQUIRED - Host IoCs clean, but patches are missing or a server restart is still required.'
     } elseif ($logMatchCount -gt 0 -or $staticKeyCount -gt 0 -or $accountHitCount -gt 0) {
@@ -1168,6 +1258,7 @@ function Invoke-NemesIISTriage {
         W3SVCStartMode  = $w3svcStart
         IISInstalled    = $iisInstalled
         AspNetFeatures  = $aspNetFeatText
+        Http2Http3      = $httpProto.StatusText
         HostIoCCount    = $hostIoCFounds.Count
         HostIoCSummary  = ($hostIoCFounds -join '; ')
         LogMatchCount   = $logMatchCount
@@ -1309,6 +1400,7 @@ function Export-TriageReports {
         DotNetVersion   = Protect-CsvCell $Result.DotNetVersion
         W3SVCStatus     = Protect-CsvCell $Result.W3SVCStatus
         AspNetFeatures  = Protect-CsvCell $Result.AspNetFeatures
+        Http2Http3      = Protect-CsvCell $Result.Http2Http3
         OverallStatus   = Protect-CsvCell $Result.OverallStatus
         HostIoCCount    = $Result.HostIoCCount
         HostIoCSummary  = Protect-CsvCell $Result.HostIoCSummary
@@ -1771,39 +1863,44 @@ $btnPanel.Height = 52
 $btnPanel.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 
 $btnCopy = New-Object System.Windows.Forms.Button
-$btnCopy.Text = "Copy Ticket Attestation"
-$btnCopy.Size = New-Object System.Drawing.Size(180, 32)
+$btnCopy.Text = "Copy Attestation"
+$btnCopy.Size = New-Object System.Drawing.Size(130, 32)
 $btnCopy.Location = New-Object System.Drawing.Point(16, 10)
 $btnCopy.Enabled = $false
 
 $btnOpenHtml = New-Object System.Windows.Forms.Button
-$btnOpenHtml.Text = "Open HTML Report"
-$btnOpenHtml.Size = New-Object System.Drawing.Size(145, 32)
-$btnOpenHtml.Location = New-Object System.Drawing.Point(206, 10)
+$btnOpenHtml.Text = "Open HTML"
+$btnOpenHtml.Size = New-Object System.Drawing.Size(105, 32)
+$btnOpenHtml.Location = New-Object System.Drawing.Point(154, 10)
 $btnOpenHtml.Enabled = $false
 
 $btnOpenDir = New-Object System.Windows.Forms.Button
-$btnOpenDir.Text = "Open Reports Folder (CSV/JSON)"
-$btnOpenDir.Size = New-Object System.Drawing.Size(210, 32)
-$btnOpenDir.Location = New-Object System.Drawing.Point(361, 10)
+$btnOpenDir.Text = "Reports (CSV/JSON)"
+$btnOpenDir.Size = New-Object System.Drawing.Size(145, 32)
+$btnOpenDir.Location = New-Object System.Drawing.Point(267, 10)
 $btnOpenDir.Enabled = $false
 
 $btnRerun = New-Object System.Windows.Forms.Button
-$btnRerun.Text = "Re-Run Triage"
-$btnRerun.Size = New-Object System.Drawing.Size(115, 32)
-$btnRerun.Location = New-Object System.Drawing.Point(581, 10)
+$btnRerun.Text = "Re-Run"
+$btnRerun.Size = New-Object System.Drawing.Size(82, 32)
+$btnRerun.Location = New-Object System.Drawing.Point(420, 10)
 $btnRerun.Enabled = $false
+
+$btnGenKey = New-Object System.Windows.Forms.Button
+$btnGenKey.Text = "Rotate MachineKey..."
+$btnGenKey.Size = New-Object System.Drawing.Size(155, 32)
+$btnGenKey.Location = New-Object System.Drawing.Point(510, 10)
 
 $btnInstall = New-Object System.Windows.Forms.Button
 $btnInstall.Text = "Install Missing KBs..."
-$btnInstall.Size = New-Object System.Drawing.Size(165, 32)
-$btnInstall.Location = New-Object System.Drawing.Point(706, 10)
+$btnInstall.Size = New-Object System.Drawing.Size(175, 32)
+$btnInstall.Location = New-Object System.Drawing.Point(673, 10)
 $btnInstall.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
 $btnInstall.ForeColor = [System.Drawing.Color]::White
 $btnInstall.FlatStyle = 'Flat'
 $btnInstall.Enabled = $false
 
-$btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun, $btnInstall))
+$btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun, $btnGenKey, $btnInstall))
 
 # Compact 1-line Patch Folder Bar (supports dropdown presets, Browse..., or manual UNC path)
 $patchBarPanel = New-Object System.Windows.Forms.Panel
@@ -2023,7 +2120,7 @@ $runScanAction = {
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $exportFuncs = @(
         'Test-IsAdministrator', 'ConvertTo-HtmlSafe', 'Protect-CsvCell', 'Read-XmlSafe',
-        'Get-DotNetVersionInfo', 'Get-SystemWebDllVersion', 'Get-ServerVersionCategory', 'Get-RequiredKBs', 'Get-InstalledKBMap',
+        'Get-DotNetVersionInfo', 'Get-SystemWebDllVersion', 'Get-Http2Http3Exposure', 'Get-ServerVersionCategory', 'Get-RequiredKBs', 'Get-InstalledKBMap',
         'Test-PendingReboot', 'Get-IISDirectories', 'Search-LogsForPatterns', 'Find-HistoricalW3wpSpawns',
         'Find-StaticAspNetMachineKeys', 'Find-PersistenceArtifact', 'Get-DemoAuditResult', 'Invoke-NemesIISTriage', 'Export-TriageReports'
     )
@@ -2101,6 +2198,60 @@ $btnOpenDir.Add_Click({
 })
 
 $btnRerun.Add_Click($runScanAction)
+
+$btnGenKey.Add_Click({
+    $mkForm = New-Object System.Windows.Forms.Form
+    $mkForm.Text = 'Generate Fresh ASP.NET machineKey (Read-Only Helper)'
+    $mkForm.Size = New-Object System.Drawing.Size(700, 290)
+    $mkForm.FormBorderStyle = 'FixedDialog'
+    $mkForm.MaximizeBox = $false
+    $mkForm.MinimizeBox = $false
+    $mkForm.StartPosition = 'CenterParent'
+    $mkForm.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.UseMnemonic = $false
+    $lblInfo.Location = New-Object System.Drawing.Point(16, 14)
+    $lblInfo.Size = New-Object System.Drawing.Size(650, 56)
+    $lblInfo.Text = "Paste this cryptographically secure snippet inside <system.web> in web.config (or across all nodes in a web farm) to rotate compromised/exposed ASP.NET machine keys.`r`nNote: Rotating machineKey invalidates active user sessions and requires recycling the IIS AppPool. This helper NEVER modifies files."
+
+    $txtKey = New-Object System.Windows.Forms.TextBox
+    $txtKey.Multiline = $true
+    $txtKey.ReadOnly = $true
+    $txtKey.WordWrap = $true
+    $txtKey.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+    $txtKey.Location = New-Object System.Drawing.Point(16, 78)
+    $txtKey.Size = New-Object System.Drawing.Size(650, 108)
+    $txtKey.Text = New-AspNetMachineKeySnippet
+
+    $bCopyKey = New-Object System.Windows.Forms.Button
+    $bCopyKey.Text = 'Copy XML Snippet'
+    $bCopyKey.Size = New-Object System.Drawing.Size(145, 30)
+    $bCopyKey.Location = New-Object System.Drawing.Point(16, 200)
+    $bCopyKey.Add_Click({
+        [System.Windows.Forms.Clipboard]::SetText($txtKey.Text)
+        $bCopyKey.Text = 'Copied!'
+    })
+
+    $bRegen = New-Object System.Windows.Forms.Button
+    $bRegen.Text = 'Regenerate'
+    $bRegen.Size = New-Object System.Drawing.Size(110, 30)
+    $bRegen.Location = New-Object System.Drawing.Point(170, 200)
+    $bRegen.Add_Click({
+        $txtKey.Text = New-AspNetMachineKeySnippet
+        $bCopyKey.Text = 'Copy XML Snippet'
+    })
+
+    $bClose = New-Object System.Windows.Forms.Button
+    $bClose.Text = 'Close'
+    $bClose.Size = New-Object System.Drawing.Size(90, 30)
+    $bClose.Location = New-Object System.Drawing.Point(576, 200)
+    $bClose.Add_Click({ $mkForm.Close() })
+
+    $mkForm.Controls.AddRange(@($lblInfo, $txtKey, $bCopyKey, $bRegen, $bClose))
+    [void]$mkForm.ShowDialog($form)
+    $mkForm.Dispose()
+})
 
 # Background Patch Installer Timer & Action (Opt-In, Safety-Gated)
 $script:InstSync     = $null

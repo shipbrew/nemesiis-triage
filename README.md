@@ -1,12 +1,12 @@
-# 🛡️ NemesIIS-Triage (`CVE-2026-142748` & `CVE-2026-105519`)
+# 🛡️ NemesIIS-Triage (`CVE-2026-142748`, `CVE-2026-105519` & `CVE-2026-145705` IIS2Bleed)
 
 [![PowerShell Security Lint & Smoke Tests](https://github.com/shipbrew/nemesiis-triage/actions/workflows/lint.yml/badge.svg)](https://github.com/shipbrew/nemesiis-triage/actions/workflows/lint.yml)
 [![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-blue.svg)](https://learn.microsoft.com/powershell/)
 [![Mode: Read-Only](https://img.shields.io/badge/Mode-Forensics--Safe%20Read--Only-brightgreen.svg)](#read-only-transparency)
-[![CVEs](https://img.shields.io/badge/CVEs-CVE--2026--142748%20%7C%20CVE--2026--105519-red.svg)](#supported-os--december-2026-patch-matrix)
+[![CVEs](https://img.shields.io/badge/CVEs-CVE--2026--142748%20%7C%20CVE--2026--105519%20%7C%20CVE--2026--145705-red.svg)](#supported-os--december-2026-patch-matrix)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**A zero-dependency, forensics-safe PowerShell GUI & CLI triage toolkit for Windows Server fleets responding to NemesIIS (`CVE-2026-142748`) and the companion December 10, 2026 IIS out-of-band update (`CVE-2026-105519`).**
+**A zero-dependency, forensics-safe PowerShell GUI, CLI & WinRM Fleet triage toolkit for Windows Server fleets responding to the December 2026 IIS Triple-Threat: NemesIIS (`CVE-2026-142748`), IIS Path-Bypass (`CVE-2026-105519`), and IIS2Bleed (`CVE-2026-145705`).**
 
 ---
 
@@ -133,14 +133,22 @@ Run once from an internet-connected admin workstation to populate a shared `Patc
 .\Download-OfficialPatches.ps1 -DryRun
 ```
 
+### 6. Concurrent WinRM Multi-Server Fleet Scan (`Invoke-FleetTriage.ps1` — `v1.5.0`)
+Scan dozens or hundreds of Windows Servers in parallel from a single admin workstation (executes in-memory on remote hosts with **zero remote disk writes**) and outputs a consolidated fleet CSV:
+
+```powershell
+.\Invoke-FleetTriage.ps1 -ServerListFile .\servers.txt -ThrottleLimit 15 -OutputDir "\\FileServer\IT\FleetReports"
+```
+
 ---
 
-## 🔍 What It Checks (12-Point Coverage Matrix)
+## 🔍 What It Checks (13-Point Coverage Matrix)
 
 | Phase | Check | What It Inspects |
 | :--- | :--- | :--- |
 | **Step 1** | **Host & OS Inventory** | Hostname, IPv4, OS Caption/Build, `.NET Framework` Release, **`System.Web.dll` FileVersion** (32/64-bit v2 & v4), Last Boot Time |
 | **Step 1** | **IIS & ASP.NET (`W3SVC`)** | Status (`Running` / `Stopped` / `Not listed`), StartMode, and installed **Classic ASP.NET Windows Features (`Web-Asp-Net*`)** |
+| **Step 1** | **IIS2Bleed (`HTTP/2 & HTTP/3`)** | Checks `HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters` for active HTTP/2 & HTTP/3 exposure (`CVE-2026-145705`) |
 | **Step 2** | **Defender History** | `Get-MpThreatDetection` + Defender Operational Event Log (`1006, 1007, 1116, 1117`) since `2026-12-02` |
 | **Step 2** | **IIS Web Folders** | Dynamically reads `applicationHost.config` + `C:\inetpub\wwwroot` for recent `.aspx/.ashx/.asmx` webshells (>= `2026-12-08`) and **Mallox ransomware extensions (`.sorry`, `.rox`)** |
 | **Step 2** | **Temp / ProgramData / Public** | `C:\Windows\Temp`, `C:\ProgramData`, `C:\Users\Public` for **FleetAgent V8 / AVKiller** drops (`svc.exe`, `winsvc.exe`, `v8agent.exe`, `p.ps1`, `s.b64`, `avkiller_2d.zip`, `winmm.dll`, `o_*`, `.sorry`, `.rox`) + **automatic SHA-256 malware hash matching** |
