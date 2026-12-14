@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.4.3'
+$ToolVersion = '1.4.4'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
@@ -1472,6 +1472,20 @@ function Test-MicrosoftMsuPackage {
     }
 }
 
+function Format-WusaExitCode {
+    param([int]$ExitCode)
+    $hex = '0x{0:X8}' -f ($ExitCode -band 0xFFFFFFFF)
+    switch ($ExitCode) {
+        1618        { return "Exit 1618 ($hex): Another Windows Update / wusa installation is already running in the background. Wait a few minutes and click Re-Run Triage." }
+        -2145124330 { return "Exit $hex (WU_E_INSTALL_NOT_ALLOWED): Another installation is already in progress. Wait for it to finish, then click Re-Run Triage." }
+        -2147023278 { return "Exit $hex (ERROR_INSTALL_ALREADY_RUNNING): Another installation is already in progress. Wait for it to finish, then retry." }
+        -2145124329 { return "Exit $hex (WU_E_NOT_APPLICABLE): Update is not applicable to this OS/build, or a prerequisite / pending reboot must be completed first." }
+        -2147024891 { return "Exit $hex (Access Denied): Administrator privileges are required to install this update." }
+        -2147024784 { return "Exit $hex (Disk Full): Not enough free disk space on the system drive to extract and stage this update." }
+        default     { return "Exit $ExitCode ($hex): Installation did not complete. Check Windows Event Viewer -> Setup log (or reboot first if Pending Reboot is True)." }
+    }
+}
+
 function Install-MissingKBPackage {
     <#
     .SYNOPSIS
@@ -1519,10 +1533,10 @@ function Install-MissingKBPackage {
                 $sizeNote = if ($szMB -ge 300) { "large ${szMB} MB CU; extracting & staging typically takes 5-15 mins" } else { "${szMB} MB" }
                 if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 20 + ($idx * 12))) "Tier 1 (Offline): Signature verified! Installing $kb via wusa.exe ($sizeNote)..." }
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
-                if ($p.ExitCode -in @(0, 3010, 2359302)) {
+                if ($p.ExitCode -in @(0, 3010, 1641, 2359302)) {
                     $installed.Add("$kb (Offline MSU)")
                 } else {
-                    $failed.Add("$kb (wusa exit code $($p.ExitCode))")
+                    $failed.Add("$kb — $(Format-WusaExitCode -ExitCode $p.ExitCode)")
                 }
             } catch {
                 $failed.Add("$kb ($($_.Exception.Message))")
@@ -1651,10 +1665,10 @@ function Install-MissingKBPackage {
                 if ($ProgressCallback) { & $ProgressCallback 92 "Tier 3: Signature verified! Installing $kb via wusa.exe ($dlNote)..." }
                 try {
                     $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$mainMsuPath`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
-                    if ($p.ExitCode -in @(0, 3010, 2359302)) {
+                    if ($p.ExitCode -in @(0, 3010, 1641, 2359302)) {
                         $installed.Add("$kb (Catalog Auto-Download -> $cacheDir)")
                     } else {
-                        $failed.Add("$kb (wusa exit code $($p.ExitCode))")
+                        $failed.Add("$kb — $(Format-WusaExitCode -ExitCode $p.ExitCode)")
                     }
                 } catch {
                     $failed.Add("$kb ($($_.Exception.Message))")
@@ -2166,6 +2180,9 @@ $instTimer.Add_Tick({
                 return
             }
         } elseif ($summaryLines.Count -gt 0) {
+            if ($ir.Failed.Count -gt 0) {
+                $lblStatus.Text = "Patch notice: $($ir.Failed[0])"
+            }
             if ($script:LatestResult -and $script:LatestResult.HostIoCCount -eq 0 -and $script:LatestResult.MissingKBs.Count -gt 0) {
                 $btnInstall.Enabled = $true
             }
@@ -2230,7 +2247,7 @@ $installAction = {
     })
 
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    foreach ($fn in @('Resolve-MicrosoftCatalogUrl', 'Test-MicrosoftMsuPackage', 'Install-MissingKBPackage')) {
+    foreach ($fn in @('Resolve-MicrosoftCatalogUrl', 'Test-MicrosoftMsuPackage', 'Format-WusaExitCode', 'Install-MissingKBPackage')) {
         $cmd = Get-Command -Name $fn -CommandType Function -ErrorAction SilentlyContinue
         if ($cmd) {
             $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($cmd.Name, $cmd.Definition)))
