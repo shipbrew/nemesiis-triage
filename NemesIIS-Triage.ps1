@@ -1439,6 +1439,7 @@ function Test-MicrosoftMsuPackage {
           1. If the official filename embeds a 40-char SHA-1 suffix (_<40hex>.msu), verifies SHA-1 matches.
           2. Verifies Microsoft Authenticode signature is Valid.
     #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingBrokenHashAlgorithms', '', Justification = 'Microsoft Update Catalog filenames embed SHA-1 checksums for download completeness; Authenticode signature is also verified.')]
     param([Parameter(Mandatory)][string]$FilePath)
 
     if (-not (Test-Path $FilePath)) {
