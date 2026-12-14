@@ -17,13 +17,27 @@
 
 ![NemesIIS-Triage Action Required GUI](docs/gui-action-required.png)
 
-### 2. Post-Install Restart Prompt — Safe After-Hours Deferral (`No` by Default)
-*Never force-reboots during business hours. Administrators can safely choose **No** to defer the restart until after everyone has left.*
+### 2. Multi-Server Fleet Rollup (`NemesIIS_Summary.csv`)
+*Every run automatically appends a schema-safe, formula-injection-protected row into a central CSV for instant fleet-wide tracking.*
 
-![Post-Install Restart Deferral Prompt](docs/restart-prompt-demo.png)
+![Multi-Server Fleet Summary CSV](docs/csv-fleet-summary-demo.png)
 
-### 3. Suspected Compromise — Forensics-Safe Hard Gate (`Install Locked`)
+### 3. Safe Remediation UX — Pre-Install Confirmation & After-Hours Restart Deferral
+*4-Tier installer verifies Microsoft Authenticode signatures and **never force-reboots** during business hours (defaults to **No**).*
+
+| Pre-Install 4-Tier Confirmation | Post-Install Restart Prompt (Default: `No`) |
+| :---: | :---: |
+| ![4-Tier Pre-Install Confirmation](docs/install-confirm-demo.png) | ![Post-Install Restart Deferral Prompt](docs/restart-prompt-demo.png) |
+
+### 4. Suspected Compromise — Forensics-Safe Hard Gate (`Install Locked`)
 ![NemesIIS-Triage Suspected Compromise GUI](docs/gui-demo.png)
+
+<details>
+<summary><strong>⬇️ Click to view Jump-Box Pre-Downloader CLI (`Download-OfficialPatches.ps1`) screenshot</strong></summary>
+
+![Download-OfficialPatches CLI Output](docs/patch-downloader-cli-demo.png)
+
+</details>
 
 <details>
 <summary><strong>✅ Click to view Compliant (Patched &amp; Rebooted) GUI screenshot</strong></summary>
@@ -38,6 +52,26 @@
 ![NemesIIS-Triage HTML Report](docs/html-report-demo.png)
 
 </details>
+
+---
+
+## 🧭 Forensics-Safe Decision Architecture
+
+```mermaid
+flowchart TD
+    A["Launch NemesIIS-Triage (Strictly Read-Only)"] --> B["Step 1: OS, .NET, System.Web.dll & IIS / Web-Asp-Net*"]
+    B --> C{"IIS (W3SVC) Installed?"}
+    C -- No --> E["Step 3: Dual-CVE Patch & Pending Reboot Check"]
+    C -- Yes --> D["Step 2: 8-Point Compromise & Persistence Triage\n(Defender, Webshells/Mallox, FleetAgent SHA-256, Tasks,\nIIS/HTTPERR Logs, w3wp 4688/Sysmon, machineKey, Run/4720)"]
+    D --> E
+    E --> F{"Host IoCs > 0?"}
+    F -- "YES (ALERT)" --> G["HARD STOP — Install Button LOCKED\nEscalate to Security / IR\n(Do NOT restart, patch, scan, or delete)"]
+    F -- "NO (CLEAN)" --> H{"Missing Dec 2026 KBs?"}
+    H -- No --> I["COMPLIANT — Export HTML / JSON / CSV\n& Copy Ticket Attestation"]
+    H -- Yes --> J["Unlock 4-Tier Installer (Opt-In)\n1. Offline Patches\\ (MS Signed)\n2. WSUS / Windows Update\n3. Auto Microsoft Catalog CDN\n4. Browser Fallback"]
+    J --> K["Restart Prompt (Default: No)\nDefer to After-Hours or Reboot Now"]
+    K --> I
+```
 
 ---
 
