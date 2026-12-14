@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.4.2'
+$ToolVersion = '1.4.3'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
@@ -1515,7 +1515,9 @@ function Install-MissingKBPackage {
                     $failed.Add("$kb (REJECTED: $($ver.Reason) on $($msuFile.Name))")
                     continue
                 }
-                if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 20 + ($idx * 12))) "Tier 1 (Offline): Signature verified! Installing $kb via wusa.exe (large CUs may take 5-15 mins)..." }
+                $szMB = [Math]::Round($msuFile.Length / 1MB, 1)
+                $sizeNote = if ($szMB -ge 300) { "large ${szMB} MB CU; extracting & staging typically takes 5-15 mins" } else { "${szMB} MB" }
+                if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 20 + ($idx * 12))) "Tier 1 (Offline): Signature verified! Installing $kb via wusa.exe ($sizeNote)..." }
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
                 if ($p.ExitCode -in @(0, 3010, 2359302)) {
                     $installed.Add("$kb (Offline MSU)")
@@ -1644,7 +1646,9 @@ function Install-MissingKBPackage {
             }
 
             if ($dlOk -and $mainMsuPath) {
-                if ($ProgressCallback) { & $ProgressCallback 92 "Tier 3: Installing verified $kb via wusa.exe (/quiet /norestart)..." }
+                $dlSzMB = [Math]::Round((Get-Item -Path $mainMsuPath).Length / 1MB, 1)
+                $dlNote = if ($dlSzMB -ge 300) { "large ${dlSzMB} MB CU; extracting & staging typically takes 5-15 mins" } else { "${dlSzMB} MB" }
+                if ($ProgressCallback) { & $ProgressCallback 92 "Tier 3: Signature verified! Installing $kb via wusa.exe ($dlNote)..." }
                 try {
                     $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$mainMsuPath`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
                     if ($p.ExitCode -in @(0, 3010, 2359302)) {
@@ -2094,14 +2098,19 @@ $instTimer.Interval  = 200
 
 $instTimer.Add_Tick({
     if (-not $script:InstSync) { return }
-    $pct = [Math]::Min(100, [Math]::Max(0, [int]$script:InstSync.Percent))
-    if ($progBar.Value -ne $pct) { $progBar.Value = $pct }
-    if ($script:InstSync.Message -and ($lblStatus.Text -ne $script:InstSync.Message)) {
-        $lblStatus.Text = $script:InstSync.Message
+    $elapsed = ''
+    if ($script:InstSync.StartTime) {
+        $span = (Get-Date) - $script:InstSync.StartTime
+        $elapsed = " [Elapsed: $([int]$span.TotalMinutes):$($span.Seconds.ToString('00'))]"
+    }
+    if ($script:InstSync.Message) {
+        $lblStatus.Text = "$($script:InstSync.Message)$elapsed"
     }
 
     if ($script:InstSync.Done) {
         $instTimer.Stop()
+        $progBar.Style = 'Continuous'
+        $progBar.Value = 100
         try {
             if ($script:InstPS -and $script:InstHandle) { $null = $script:InstPS.EndInvoke($script:InstHandle) }
         } catch { $null = $_ }
@@ -2207,15 +2216,17 @@ $installAction = {
     $btnCopy.Enabled     = $false
     $btnOpenHtml.Enabled = $false
     $btnOpenDir.Enabled  = $false
-    $progBar.Value       = 5
+    $progBar.Style       = 'Marquee'
+    $progBar.MarqueeAnimationSpeed = 30
     $lblStatus.Text      = "Starting 4-tier patch installation for $kbsText..."
 
     $script:InstSync = [hashtable]::Synchronized(@{
-        Percent = 5
-        Message = "Starting 4-tier patch installation for $kbsText..."
-        Done    = $false
-        Result  = $null
-        Error   = $null
+        Percent   = 5
+        Message   = "Starting 4-tier patch installation for $kbsText..."
+        StartTime = (Get-Date)
+        Done      = $false
+        Result    = $null
+        Error     = $null
     })
 
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
