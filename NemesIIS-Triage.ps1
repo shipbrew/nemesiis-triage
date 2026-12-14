@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.4.1'
+$ToolVersion = '1.4.2'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
@@ -1515,6 +1515,7 @@ function Install-MissingKBPackage {
                     $failed.Add("$kb (REJECTED: $($ver.Reason) on $($msuFile.Name))")
                     continue
                 }
+                if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 20 + ($idx * 12))) "Tier 1 (Offline): Signature verified! Installing $kb via wusa.exe (large CUs may take 5-15 mins)..." }
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
                 if ($p.ExitCode -in @(0, 3010, 2359302)) {
                     $installed.Add("$kb (Offline MSU)")
