@@ -46,11 +46,12 @@
 - **Zero Dependencies & Plaintext**: Single native Windows PowerShell 5.1+ `.ps1` script — no compiled `.exe`, works offline, with optional external [`iocs.json`](iocs.json) for rapid campaign IoC updates.
 - **Dual-CVE Patch Verification + Supersession Logic**: Checks both the **Dec 8 `.NET Framework` updates (`CVE-2026-142748`)** and **Dec 10 Windows OOB updates (`CVE-2026-105519`)** across `Get-HotFix`, CBS Registry, and Uninstall keys — and correctly handles **Windows Server 2016 `KB5134786` being superseded by `KB5143581`**.
 - **ASP.NET Static `machineKey` Exposure Check**: Per post-exploitation guidance from CrowdStrike and CISA, flags `web.config` and `machine.config` files containing static/hardcoded `validationKey` or `decryptionKey` values that require rotation if exposed pre-patch (**never logs or displays key values**).
-- **Optional Safety-Gated 1-Click Patch Installer (`v1.2.0`)**: Strictly read-only by default. Only when **Host IoCs = 0** and missing KBs exist, the **Install Missing KBs** button (or double-clicking the Step 3 row) unlocks a 3-tier installer:
-  1. **Offline `Patches\*.msu`** (pre-stage `.msu` files once on your share for instant `wusa.exe /quiet /norestart` deployment across all servers)
-  2. **Native Windows Update / WSUS COM API** (`Microsoft.Update.Session`)
-  3. **Microsoft Update Catalog Fallback** (opens the exact KB search page for OOB patches not yet synced to WSUS)
-  - Never auto-restarts — prompts **Yes / No** after installation completes.
+- **Optional Safety-Gated 4-Tier Patch Installer + Custom Patch Folder (`v1.4.0`)**: Strictly read-only by default. Only when **Host IoCs = 0** and missing KBs exist, the **Install Missing KBs** button (or double-clicking Step 3) unlocks a 4-tier installer with a configurable **Patch Folder (Local or UNC share)**:
+  1. **Offline Cache (`Patches\*.msu`)** — verifies Microsoft Authenticode signature before installing via `wusa.exe /quiet /norestart`.
+  2. **Native Windows Update / WSUS COM API** (`Microsoft.Update.Session`).
+  3. **Auto Microsoft Update Catalog Download** — automatically detects your exact OS (`24H2`/`21H2`/`2019`/`2016`, x64), resolves official `*.microsoft.com` / `*.windowsupdate.com` `.msu` links (including Server 2025 Checkpoint prerequisites), caches into `Patches\`, verifies Microsoft signature, and installs silently.
+  4. **Offline Fallback** — opens Microsoft Update Catalog in browser if the server has no internet access.
+  - Never auto-restarts — prompts **Yes / No** (default: **No**) so you can defer reboot until after-hours.
 - **Instant Multi-Host Reporting**: Exports a clean per-server **HTML report**, structured **JSON** (for SIEM ingestion), copy-ready **Ticket Attestation** text, and automatically appends one row per host to a central **`NemesIIS_Summary.csv`**.
 
 ---
@@ -83,6 +84,17 @@ Inspect a suspected compromised host without writing any HTML, JSON, or CSV file
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NemesIIS-Triage.ps1 -NoFileOutput
+```
+
+### 5. Pre-Download Official Microsoft Patches for Air-Gapped / Fleet Use (`Download-OfficialPatches.ps1`)
+Run once from an internet-connected admin workstation to populate a shared `Patches\` folder (zero binaries are hosted in this repo; all files come directly from Microsoft Update Catalog with mandatory Authenticode verification):
+
+```powershell
+# Download official x64 .msu patches for Server 2025 & 2022 into a central UNC share
+.\Download-OfficialPatches.ps1 -ServerVersion 2025,2022 -OutputDir "\\fileserver\share\NemesIIS-Triage\Patches"
+
+# Or preview resolved Microsoft CDN URLs without downloading
+.\Download-OfficialPatches.ps1 -DryRun
 ```
 
 ---

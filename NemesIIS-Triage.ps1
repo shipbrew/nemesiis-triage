@@ -37,16 +37,18 @@ param(
     [switch]$Demo,
     [switch]$NoFileOutput,
     [string]$OutputDir,
+    [string]$PatchesDir,
     [string]$IoCFile
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.3.1'
+$ToolVersion = '1.4.0'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
-if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
+if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
+if (-not $PatchesDir) { $PatchesDir = Join-Path $ScriptDir 'Patches' }
 
 #region IoC & Patch Configuration (Built-in defaults + optional external iocs.json)
 
@@ -1368,17 +1370,81 @@ function Export-TriageReports {
 
 #region Optional Safety-Gated Patch Installer (Opt-In Only, Never Auto-Runs)
 
+function Resolve-MicrosoftCatalogUrl {
+    <#
+    .SYNOPSIS
+        Queries official Microsoft Update Catalog for a given KB + Windows Server version (x64)
+        and returns allowlisted *.microsoft.com / *.windowsupdate.com .msu download URLs.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$KB,
+        [Parameter(Mandatory)][string]$ServerCategory
+    )
+
+    $mustMatch = switch ($ServerCategory) {
+        'Server 2025' { '2025|24H2' }
+        'Server 2022' { '2022|21H2' }
+        'Server 2019' { '2019|1809' }
+        'Server 2016' { '2016|1607' }
+        default       { 'Server' }
+    }
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    } catch { $null = $_ }
+
+    $searchUrl = "https://www.catalog.update.microsoft.com/Search.aspx?q=$KB"
+    $html = (Invoke-WebRequest -Uri $searchUrl -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop).Content
+    $linkMatches = [regex]::Matches($html, '(?s)goToDetails\("([0-9a-fA-F\-]{36})"\)[^>]*>\s*([^<]+?)\s*</a>')
+
+    $pickedGuid  = $null
+    $pickedTitle = ''
+    foreach ($m in $linkMatches) {
+        $guid  = $m.Groups[1].Value
+        $title = [System.Net.WebUtility]::HtmlDecode($m.Groups[2].Value.Trim())
+        if (($title -match 'x64') -and ($title -match $mustMatch) -and ($title -notmatch 'ARM64|x86|Dynamic')) {
+            if (-not $pickedGuid -or ($title -match 'Server' -and $pickedTitle -notmatch 'Server')) {
+                $pickedGuid  = $guid
+                $pickedTitle = $title
+            }
+        }
+    }
+
+    if (-not $pickedGuid) { return @() }
+
+    $body = @{ updateIDs = "[{`"size`":0,`"languages`":`"`",`"uidInfo`":`"$pickedGuid`",`"updateID`":`"$pickedGuid`"}]" }
+    $dlHtml = (Invoke-WebRequest -Uri 'https://www.catalog.update.microsoft.com/DownloadDialog.aspx' -Method Post -Body $body -UseBasicParsing -TimeoutSec 20 -ErrorAction Stop).Content
+    $urlMatches = [regex]::Matches($dlHtml, "downloadInformation\[\d+\]\.files\[\d+\]\.url\s*=\s*'([^']+)'")
+
+    $validUrls = New-Object System.Collections.Generic.List[string]
+    foreach ($um in $urlMatches) {
+        $u = $um.Groups[1].Value
+        if ($u -match '\.msu$') {
+            try {
+                $uri = [uri]$u
+                # Strict Microsoft official CDN domain allowlist
+                if ($uri.Scheme -eq 'https' -and ($uri.Host -match '(^|\.)microsoft\.com$' -or $uri.Host -match '(^|\.)windowsupdate\.com$')) {
+                    if (-not $validUrls.Contains($u)) { $validUrls.Add($u) }
+                }
+            } catch { $null = $_ }
+        }
+    }
+    return @($validUrls)
+}
+
 function Install-MissingKBPackage {
     <#
     .SYNOPSIS
-        3-tier opt-in installer for missing December 2026 KBs (only invoked after hard safety gate + user confirmation):
-          Tier 1: Local offline Patches\ folder (*KBxxxxxxx*.msu via wusa.exe /quiet /norestart)
+        4-tier opt-in installer for missing December 2026 KBs (only invoked after hard safety gate + user confirmation):
+          Tier 1: Local / UNC PatchesDir (*KBxxxxxxx*.msu — verifies Microsoft Authenticode -> wusa.exe /quiet /norestart)
           Tier 2: Native Windows Update / WSUS COM API (Microsoft.Update.Session)
-          Tier 3: Returns any remaining unfound KBs so the UI can open Microsoft Update Catalog.
+          Tier 3: Auto-download official .msu directly from Microsoft Update Catalog (domain allowlist + Authenticode verify)
+          Tier 4: Fallback — returns any still-unfound KBs so the UI can open Microsoft Update Catalog in browser.
     #>
     param(
         [string[]]$MissingKBs,
         [string]$PatchesDir,
+        [string]$ServerCategory,
         [scriptblock]$ProgressCallback
     )
 
@@ -1387,7 +1453,7 @@ function Install-MissingKBPackage {
     $catalog   = New-Object System.Collections.Generic.List[string]
     $remaining = New-Object System.Collections.Generic.List[string]
 
-    # Tier 1: Check local offline Patches\ folder
+    # Tier 1: Check local / UNC Patches folder
     $idx = 0
     foreach ($kb in $MissingKBs) {
         $idx++
@@ -1397,9 +1463,8 @@ function Install-MissingKBPackage {
         }
 
         if ($msuFile) {
-            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 10 + ($idx * 15))) "Tier 1 (Offline): Verifying Microsoft signature & installing $kb from $($msuFile.Name)..." }
+            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(35, 10 + ($idx * 10))) "Tier 1 (Offline): Verifying Microsoft signature & installing $kb from $($msuFile.Name)..." }
             try {
-                # Supply-chain defense: verify valid Microsoft Authenticode signature before executing wusa.exe
                 $sig = Get-AuthenticodeSignature -FilePath $msuFile.FullName -ErrorAction Stop
                 $sigSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
                 if ($sig.Status -ne 'Valid' -or ($sigSubject -notmatch 'Microsoft')) {
@@ -1407,7 +1472,6 @@ function Install-MissingKBPackage {
                     continue
                 }
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
-                # Exit codes: 0 = Success, 3010 = Success (Reboot Required), 2359302 = Already Installed
                 if ($p.ExitCode -in @(0, 3010, 2359302)) {
                     $installed.Add("$kb (Offline MSU)")
                 } else {
@@ -1422,14 +1486,15 @@ function Install-MissingKBPackage {
     }
 
     # Tier 2: Native Windows Update / WSUS COM API for remaining KBs
+    $afterWu = New-Object System.Collections.Generic.List[string]
     if ($remaining.Count -gt 0) {
-        if ($ProgressCallback) { & $ProgressCallback 55 "Tier 2 (WSUS / Windows Update): Searching for $($remaining -join ', ')..." }
+        if ($ProgressCallback) { & $ProgressCallback 45 "Tier 2 (WSUS / Windows Update): Searching for $($remaining -join ', ')..." }
         try {
             $session  = New-Object -ComObject Microsoft.Update.Session
             $searcher = $session.CreateUpdateSearcher()
             $searchResult = $searcher.Search("IsInstalled=0 and Type='Software'")
 
-            $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+            $toInstall  = New-Object -ComObject Microsoft.Update.UpdateColl
             $matchedKBs = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
 
             foreach ($upd in $searchResult.Updates) {
@@ -1448,17 +1513,16 @@ function Install-MissingKBPackage {
             }
 
             if ($toInstall.Count -gt 0) {
-                if ($ProgressCallback) { & $ProgressCallback 72 "Downloading $($toInstall.Count) update(s) from WSUS / Windows Update..." }
+                if ($ProgressCallback) { & $ProgressCallback 58 "Tier 2: Downloading $($toInstall.Count) update(s) from WSUS / Windows Update..." }
                 $downloader = $session.CreateUpdateDownloader()
                 $downloader.Updates = $toInstall
                 $null = $downloader.Download()
 
-                if ($ProgressCallback) { & $ProgressCallback 86 "Installing $($toInstall.Count) update(s) (no auto-reboot)..." }
+                if ($ProgressCallback) { & $ProgressCallback 66 "Tier 2: Installing $($toInstall.Count) update(s) (no auto-reboot)..." }
                 $installer = $session.CreateUpdateInstaller()
                 $installer.Updates = $toInstall
                 $instRes = $installer.Install()
 
-                # ResultCode 2 = Succeeded, 3 = SucceededWithErrors
                 if ($instRes.ResultCode -in @(2, 3)) {
                     foreach ($mk in $matchedKBs) { $installed.Add("$mk (Windows Update / WSUS)") }
                 } else {
@@ -1467,13 +1531,89 @@ function Install-MissingKBPackage {
             }
 
             foreach ($reqKb in $remaining) {
-                if (-not $matchedKBs.Contains($reqKb)) {
-                    $catalog.Add($reqKb)
-                }
+                if (-not $matchedKBs.Contains($reqKb)) { $afterWu.Add($reqKb) }
             }
         } catch {
             $null = $_
-            foreach ($reqKb in $remaining) { $catalog.Add($reqKb) }
+            foreach ($reqKb in $remaining) { $afterWu.Add($reqKb) }
+        }
+    }
+
+    # Tier 3: Auto-download official .msu from Microsoft Update Catalog -> Cache into PatchesDir -> Verify -> Install
+    if ($afterWu.Count -gt 0) {
+        # Ensure writable cache directory (fall back to %TEMP%\NemesIIS-Patches if PatchesDir is read-only)
+        $cacheDir = $PatchesDir
+        try {
+            if (-not $cacheDir) { $cacheDir = Join-Path $env:TEMP 'NemesIIS-Patches' }
+            if (-not (Test-Path $cacheDir)) { New-Item -Path $cacheDir -ItemType Directory -Force -ErrorAction Stop | Out-Null }
+            $probe = Join-Path $cacheDir ".write_test_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            [System.IO.File]::WriteAllText($probe, 'ok')
+            Remove-Item -Path $probe -Force -ErrorAction SilentlyContinue
+        } catch {
+            $null = $_
+            $cacheDir = Join-Path $env:TEMP 'NemesIIS-Patches'
+            if (-not (Test-Path $cacheDir)) { New-Item -Path $cacheDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null }
+        }
+
+        foreach ($kb in $afterWu) {
+            if ($ProgressCallback) { & $ProgressCallback 74 "Tier 3 (Microsoft Catalog): Resolving official $ServerCategory x64 URL for $kb..." }
+            $urls = @()
+            try {
+                $urls = @(Resolve-MicrosoftCatalogUrl -KB $kb -ServerCategory $ServerCategory)
+            } catch {
+                $null = $_
+            }
+
+            if ($urls.Count -eq 0) {
+                $catalog.Add($kb)
+                continue
+            }
+
+            $mainMsuPath = $null
+            $dlOk = $true
+            foreach ($u in $urls) {
+                $fname  = [System.IO.Path]::GetFileName(([uri]$u).AbsolutePath)
+                $target = Join-Path $cacheDir $fname
+                if ($ProgressCallback) { & $ProgressCallback 82 "Tier 3: Downloading $fname from Microsoft CDN..." }
+                try {
+                    if (Get-Command -Name 'curl.exe' -ErrorAction SilentlyContinue) {
+                        & curl.exe -fL --retry 2 -C - -sS -o "$target" "$u"
+                        if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
+                    } else {
+                        Invoke-WebRequest -Uri $u -OutFile $target -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+                    }
+
+                    # Mandatory Microsoft Authenticode verification
+                    $sig = Get-AuthenticodeSignature -FilePath $target -ErrorAction Stop
+                    $sigSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+                    if ($sig.Status -ne 'Valid' -or ($sigSubject -notmatch 'Microsoft')) {
+                        Remove-Item -Path $target -Force -ErrorAction SilentlyContinue
+                        throw "Invalid or non-Microsoft signature ($($sig.Status))"
+                    }
+
+                    if ($fname -match $kb) { $mainMsuPath = $target }
+                } catch {
+                    $failed.Add("$kb (Catalog download failed: $($_.Exception.Message))")
+                    $dlOk = $false
+                    break
+                }
+            }
+
+            if ($dlOk -and $mainMsuPath) {
+                if ($ProgressCallback) { & $ProgressCallback 92 "Tier 3: Installing verified $kb via wusa.exe (/quiet /norestart)..." }
+                try {
+                    $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$mainMsuPath`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
+                    if ($p.ExitCode -in @(0, 3010, 2359302)) {
+                        $installed.Add("$kb (Catalog Auto-Download -> $cacheDir)")
+                    } else {
+                        $failed.Add("$kb (wusa exit code $($p.ExitCode))")
+                    }
+                } catch {
+                    $failed.Add("$kb ($($_.Exception.Message))")
+                }
+            } elseif ($dlOk) {
+                $catalog.Add($kb)
+            }
         }
     }
 
@@ -1603,6 +1743,42 @@ $btnInstall.Enabled = $false
 
 $btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun, $btnInstall))
 
+# Compact 1-line Patch Folder Bar (supports local path or UNC share, e.g. \\FileServer\Patches)
+$patchBarPanel = New-Object System.Windows.Forms.Panel
+$patchBarPanel.Dock = 'Bottom'
+$patchBarPanel.Height = 36
+$patchBarPanel.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+
+$lblPatchDir = New-Object System.Windows.Forms.Label
+$lblPatchDir.Text = "Patch Folder (Local / UNC):"
+$lblPatchDir.UseMnemonic = $false
+$lblPatchDir.AutoSize = $true
+$lblPatchDir.Location = New-Object System.Drawing.Point(16, 9)
+
+$txtPatchDir = New-Object System.Windows.Forms.TextBox
+$txtPatchDir.Text = $PatchesDir
+$txtPatchDir.Location = New-Object System.Drawing.Point(188, 6)
+$txtPatchDir.Size = New-Object System.Drawing.Size(682, 24)
+$txtPatchDir.Anchor = 'Top, Left, Right'
+
+$btnBrowsePatch = New-Object System.Windows.Forms.Button
+$btnBrowsePatch.Text = "Browse..."
+$btnBrowsePatch.Size = New-Object System.Drawing.Size(84, 25)
+$btnBrowsePatch.Location = New-Object System.Drawing.Point(878, 5)
+$btnBrowsePatch.Anchor = 'Top, Right'
+
+$btnBrowsePatch.Add_Click({
+    $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fbd.Description = 'Select local or UNC folder for offline .msu patches (Tier 1 cache & Tier 3 download target)'
+    if ($txtPatchDir.Text -and (Test-Path $txtPatchDir.Text)) { $fbd.SelectedPath = $txtPatchDir.Text }
+    if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $txtPatchDir.Text = $fbd.SelectedPath
+    }
+    $fbd.Dispose()
+})
+
+$patchBarPanel.Controls.AddRange(@($lblPatchDir, $txtPatchDir, $btnBrowsePatch))
+
 $attPanel = New-Object System.Windows.Forms.Panel
 $attPanel.Dock = 'Bottom'
 $attPanel.Height = 148
@@ -1644,6 +1820,7 @@ $listPanel.Controls.Add($lv)
 
 $form.Controls.Add($listPanel)
 $form.Controls.Add($attPanel)
+$form.Controls.Add($patchBarPanel)
 $form.Controls.Add($btnPanel)
 $form.Controls.Add($progPanel)
 $form.Controls.Add($bannerPanel)
@@ -1950,18 +2127,20 @@ $installAction = {
         return
     }
 
-    $kbsText    = $script:LatestResult.MissingKBs -join ', '
-    $patchesDir = Join-Path $ScriptDir 'Patches'
+    $kbsText       = $script:LatestResult.MissingKBs -join ', '
+    $activePatches = if ($txtPatchDir.Text -and $txtPatchDir.Text.Trim()) { $txtPatchDir.Text.Trim() } else { Join-Path $ScriptDir 'Patches' }
     $confirmMsg = @(
         "Host IoC triage is CLEAN. Ready to install missing update(s): $kbsText",
+        "Detected Target: $($script:LatestResult.ServerCategory) (x64)",
         '',
-        'Install order:',
-        "  1. Local offline .msu in '$patchesDir' (wusa.exe /quiet /norestart)",
+        '4-Tier Install Order:',
+        "  1. Local / UNC cache in '$activePatches' (Microsoft Authenticode verified -> wusa.exe)",
         '  2. Native WSUS / Windows Update (Microsoft.Update.Session)',
-        '  3. Fallback: Open Microsoft Update Catalog page in browser',
+        '  3. Auto-download official .msu from Microsoft Update Catalog -> verify signature -> install',
+        '  4. Fallback: Open Microsoft Update Catalog page in browser (if offline)',
         '',
         'Before continuing, confirm this server is NOT waiting on third-party vendor approval.',
-        'The server will NOT restart automatically — you will be prompted after installation.',
+        'The server will NOT restart automatically — you will be prompted after installation (Default: No).',
         '',
         'Proceed now?'
     ) -join "`r`n"
@@ -1975,27 +2154,30 @@ $installAction = {
     $btnOpenHtml.Enabled = $false
     $btnOpenDir.Enabled  = $false
     $progBar.Value       = 5
-    $lblStatus.Text      = "Starting patch installation for $kbsText..."
+    $lblStatus.Text      = "Starting 4-tier patch installation for $kbsText..."
 
     $script:InstSync = [hashtable]::Synchronized(@{
         Percent = 5
-        Message = "Starting patch installation for $kbsText..."
+        Message = "Starting 4-tier patch installation for $kbsText..."
         Done    = $false
         Result  = $null
         Error   = $null
     })
 
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    $cmd = Get-Command -Name 'Install-MissingKBPackage' -CommandType Function -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($cmd.Name, $cmd.Definition)))
+    foreach ($fn in @('Resolve-MicrosoftCatalogUrl', 'Install-MissingKBPackage')) {
+        $cmd = Get-Command -Name $fn -CommandType Function -ErrorAction SilentlyContinue
+        if ($cmd) {
+            $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($cmd.Name, $cmd.Definition)))
+        }
     }
 
     $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
     $rs.Open()
-    $rs.SessionStateProxy.SetVariable('MissingKBs', $script:LatestResult.MissingKBs)
-    $rs.SessionStateProxy.SetVariable('PatchesDir', $patchesDir)
-    $rs.SessionStateProxy.SetVariable('InstSync',   $script:InstSync)
+    $rs.SessionStateProxy.SetVariable('MissingKBs',     $script:LatestResult.MissingKBs)
+    $rs.SessionStateProxy.SetVariable('PatchesDir',     $activePatches)
+    $rs.SessionStateProxy.SetVariable('ServerCategory', $script:LatestResult.ServerCategory)
+    $rs.SessionStateProxy.SetVariable('InstSync',       $script:InstSync)
 
     $ps = [powershell]::Create()
     $ps.Runspace = $rs
@@ -2007,7 +2189,7 @@ $installAction = {
                 $InstSync.Percent = $pct
                 $InstSync.Message = $msg
             }
-            $InstSync.Result = Install-MissingKBPackage -MissingKBs $MissingKBs -PatchesDir $PatchesDir -ProgressCallback $cb
+            $InstSync.Result = Install-MissingKBPackage -MissingKBs $MissingKBs -PatchesDir $PatchesDir -ServerCategory $ServerCategory -ProgressCallback $cb
         } catch {
             $InstSync.Error = $_.Exception.Message
         } finally {
