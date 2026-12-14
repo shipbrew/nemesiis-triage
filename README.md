@@ -10,10 +10,20 @@
 
 ---
 
-## 📸 Preview (`-Demo` Mode)
+## 📸 Screenshots & Workflow Preview
 
-### Desktop GUI (One-Click Read-Only Triage)
-![NemesIIS-Triage Desktop GUI](docs/gui-demo.png)
+### 1. Action Required — Host IoCs Clean, 1-Click Patch Installer Unlocked
+![NemesIIS-Triage Action Required GUI](docs/gui-action-required.png)
+
+### 2. Suspected Compromise — Forensics-Safe Hard Gate (`Install Locked`)
+![NemesIIS-Triage Suspected Compromise GUI](docs/gui-demo.png)
+
+<details>
+<summary><strong>✅ Click to view Compliant (Patched &amp; Rebooted) GUI screenshot</strong></summary>
+
+![NemesIIS-Triage Compliant GUI](docs/gui-compliant.png)
+
+</details>
 
 <details>
 <summary><strong>📄 Click to view full exported HTML Triage Report screenshot</strong></summary>

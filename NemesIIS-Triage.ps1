@@ -1694,12 +1694,15 @@ $instTimer.Add_Tick({
         if ($ir.Installed.Count -gt 0) {
             $summaryLines.Add('')
             $summaryLines.Add('A server restart is REQUIRED for the NemesIIS fix to take full effect.')
+            $summaryLines.Add('Choose [No] to defer the restart until after-hours / maintenance window (recommended during business hours).')
+            $summaryLines.Add('')
             $summaryLines.Add('Do you want to restart this server NOW?')
             $ans = [System.Windows.Forms.MessageBox]::Show(
                 ($summaryLines -join "`r`n"),
                 'Patch Installed — Restart Required',
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Question
+                [System.Windows.Forms.MessageBoxIcon]::Question,
+                [System.Windows.Forms.MessageBoxDefaultButton]::Button2
             )
             if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
                 Restart-Computer -Force
