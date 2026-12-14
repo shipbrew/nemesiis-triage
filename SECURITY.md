@@ -4,7 +4,7 @@
 
 `NemesIIS-Triage` is engineered specifically for incident triage on potentially compromised Windows Servers:
 
-1. **Strictly Read-Only**: Never executes `Restart-Computer`, `Stop-Service`, `Remove-Item`, `Start-MpScan`, or patch installers.
+1. **Strictly Read-Only by Default**: Triage execution never restarts, stops services, deletes files, runs Defender scans, or installs patches. The optional **Install Missing KBs** button (v1.2.0+) is hard-locked whenever any Host IoC is detected (`HostIoCCount > 0`), requires explicit user confirmation, uses `/norestart`, and only restarts if the administrator explicitly clicks **Yes** on the post-install prompt.
 2. **Zero-Disk-Write Mode (`-NoFileOutput`)**: Supports displaying triage results solely in memory/console/GUI without writing any report files to disk.
 3. **XXE-Hardened XML Parsing**: Parses `applicationHost.config`, `web.config`, and `machine.config` with `DtdProcessing = Prohibit` and `XmlResolver = $null`.
 4. **Output Sanitization**:

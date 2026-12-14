@@ -43,7 +43,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.1.1'
+$ToolVersion = '1.2.0'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
@@ -579,6 +579,7 @@ function Get-DemoAuditResult {
         LogMatchCount   = 1
         StaticKeyCount  = 1
         InstalledKBs    = ''
+        MissingKBs      = @('KB5137284', 'KB5143584')
         PatchesComplete = $false
         PendingReboot   = $false
         LastBoot        = '2026-11-18 04:00:00'
@@ -894,6 +895,11 @@ function Invoke-NemesIISTriage {
     }
 
     $installedTargetKBs = @($foundDotNet + $foundWin | Select-Object -Unique)
+    $missingKBList = New-Object System.Collections.Generic.List[string]
+    if ($reqKBs.Supported) {
+        if (-not $dotNetOk -and $reqKBs.DotNetKBs.Count -gt 0) { $missingKBList.Add($reqKBs.DotNetKBs[0]) }
+        if (-not $winOk    -and $reqKBs.WindowsKBs.Count -gt 0) { $missingKBList.Add($reqKBs.WindowsKBs[0]) }
+    }
 
     if (-not $reqKBs.Supported) {
         Add-Check -Step 'Step 3' -Name 'Required Dec 2026 Patches' -Status 'WARN' `
@@ -988,6 +994,7 @@ function Invoke-NemesIISTriage {
         LogMatchCount   = $logMatchCount
         StaticKeyCount  = $staticKeyCount
         InstalledKBs    = ($installedTargetKBs -join '; ')
+        MissingKBs      = @($missingKBList)
         PatchesComplete = ($reqKBs.Supported -and $dotNetOk -and $winOk)
         PendingReboot   = $reboot.IsPending
         LastBoot        = if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' }
@@ -1152,6 +1159,126 @@ function Export-TriageReports {
 
 #endregion
 
+#region Optional Safety-Gated Patch Installer (Opt-In Only, Never Auto-Runs)
+
+function Install-MissingKBPackage {
+    <#
+    .SYNOPSIS
+        3-tier opt-in installer for missing December 2026 KBs (only invoked after hard safety gate + user confirmation):
+          Tier 1: Local offline Patches\ folder (*KBxxxxxxx*.msu via wusa.exe /quiet /norestart)
+          Tier 2: Native Windows Update / WSUS COM API (Microsoft.Update.Session)
+          Tier 3: Returns any remaining unfound KBs so the UI can open Microsoft Update Catalog.
+    #>
+    param(
+        [string[]]$MissingKBs,
+        [string]$PatchesDir,
+        [scriptblock]$ProgressCallback
+    )
+
+    function Write-InstProgress {
+        param([int]$Pct, [string]$Msg)
+        if ($ProgressCallback) { & $ProgressCallback $Pct $Msg }
+    }
+
+    $installed = New-Object System.Collections.Generic.List[string]
+    $failed    = New-Object System.Collections.Generic.List[string]
+    $catalog   = New-Object System.Collections.Generic.List[string]
+    $remaining = New-Object System.Collections.Generic.List[string]
+
+    # Tier 1: Check local offline Patches\ folder
+    $idx = 0
+    foreach ($kb in $MissingKBs) {
+        $idx++
+        $msuFile = $null
+        if ($PatchesDir -and (Test-Path $PatchesDir)) {
+            $msuFile = Get-ChildItem -Path $PatchesDir -Filter "*$kb*.msu" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+
+        if ($msuFile) {
+            Write-InstProgress ([Math]::Min(45, 10 + ($idx * 15))) "Tier 1 (Offline): Installing $kb from $($msuFile.Name)..."
+            try {
+                $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
+                # Exit codes: 0 = Success, 3010 = Success (Reboot Required), 2359302 = Already Installed
+                if ($p.ExitCode -in @(0, 3010, 2359302)) {
+                    $installed.Add("$kb (Offline MSU)")
+                } else {
+                    $failed.Add("$kb (wusa exit code $($p.ExitCode))")
+                }
+            } catch {
+                $failed.Add("$kb ($($_.Exception.Message))")
+            }
+        } else {
+            $remaining.Add($kb)
+        }
+    }
+
+    # Tier 2: Native Windows Update / WSUS COM API for remaining KBs
+    if ($remaining.Count -gt 0) {
+        Write-InstProgress 55 "Tier 2 (WSUS / Windows Update): Searching for $($remaining -join ', ')..."
+        try {
+            $session  = New-Object -ComObject Microsoft.Update.Session
+            $searcher = $session.CreateUpdateSearcher()
+            $searchResult = $searcher.Search("IsInstalled=0 and Type='Software'")
+
+            $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+            $matchedKBs = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+            foreach ($upd in $searchResult.Updates) {
+                $kbMatches = $false
+                foreach ($reqKb in $remaining) {
+                    $num = $reqKb -replace '^KB', ''
+                    if (($upd.KBArticleIDs -contains $num) -or ($upd.Title -match $reqKb)) {
+                        $kbMatches = $true
+                        [void]$matchedKBs.Add($reqKb)
+                    }
+                }
+                if ($kbMatches) {
+                    if ($upd.EulaAccepted -eq $false) { $upd.AcceptEula() }
+                    [void]$toInstall.Add($upd)
+                }
+            }
+
+            if ($toInstall.Count -gt 0) {
+                Write-InstProgress 72 "Downloading $($toInstall.Count) update(s) from WSUS / Windows Update..."
+                $downloader = $session.CreateUpdateDownloader()
+                $downloader.Updates = $toInstall
+                $null = $downloader.Download()
+
+                Write-InstProgress 86 "Installing $($toInstall.Count) update(s) (no auto-reboot)..."
+                $installer = $session.CreateUpdateInstaller()
+                $installer.Updates = $toInstall
+                $instRes = $installer.Install()
+
+                # ResultCode 2 = Succeeded, 3 = SucceededWithErrors
+                if ($instRes.ResultCode -in @(2, 3)) {
+                    foreach ($mk in $matchedKBs) { $installed.Add("$mk (Windows Update / WSUS)") }
+                } else {
+                    foreach ($mk in $matchedKBs) { $failed.Add("$mk (WU ResultCode $($instRes.ResultCode))") }
+                }
+            }
+
+            foreach ($reqKb in $remaining) {
+                if (-not $matchedKBs.Contains($reqKb)) {
+                    $catalog.Add($reqKb)
+                }
+            }
+        } catch {
+            $null = $_
+            foreach ($reqKb in $remaining) { $catalog.Add($reqKb) }
+        }
+    }
+
+    Write-InstProgress 100 'Patch installation step finished.'
+
+    return [PSCustomObject]@{
+        Installed   = @($installed)
+        Failed      = @($failed)
+        CatalogOnly = @($catalog)
+    }
+}
+
+#endregion
+
 #region Execution Entrypoint (Headless CLI or WinForms GUI)
 
 if ($Headless) {
@@ -1256,7 +1383,16 @@ $btnRerun.Size = New-Object System.Drawing.Size(115, 32)
 $btnRerun.Location = New-Object System.Drawing.Point(581, 10)
 $btnRerun.Enabled = $false
 
-$btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun))
+$btnInstall = New-Object System.Windows.Forms.Button
+$btnInstall.Text = "Install Missing KBs..."
+$btnInstall.Size = New-Object System.Drawing.Size(165, 32)
+$btnInstall.Location = New-Object System.Drawing.Point(706, 10)
+$btnInstall.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
+$btnInstall.ForeColor = [System.Drawing.Color]::White
+$btnInstall.FlatStyle = 'Flat'
+$btnInstall.Enabled = $false
+
+$btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun, $btnInstall))
 
 $attPanel = New-Object System.Windows.Forms.Panel
 $attPanel.Dock = 'Bottom'
@@ -1386,6 +1522,21 @@ $pollTimer.Add_Tick({
         $btnOpenHtml.Enabled = (-not $NoFileOutput)
         $btnOpenDir.Enabled  = (-not $NoFileOutput)
         $btnRerun.Enabled    = $true
+
+        # Hard Safety Gate: Only enable Install button if Host IoCs == 0, MissingKBs > 0, supported OS, and not Demo/NoFileOutput
+        $canInstall = (-not $script:LatestResult.IsDemo) -and
+                      (-not $NoFileOutput) -and
+                      ($script:LatestResult.HostIoCCount -eq 0) -and
+                      ($script:LatestResult.MissingKBs.Count -gt 0) -and
+                      ($script:LatestResult.ServerCategory -ne 'Server 2012 or below')
+        $btnInstall.Enabled = $canInstall
+        if ($canInstall) {
+            $btnInstall.Text = "Install Missing KBs ($($script:LatestResult.MissingKBs.Count))"
+            $btnInstall.BackColor = [System.Drawing.Color]::FromArgb(217, 119, 6)
+        } else {
+            $btnInstall.Text = if ($script:LatestResult.HostIoCCount -gt 0) { 'Install Locked (IoC Alert)' } else { 'Install Missing KBs' }
+            $btnInstall.BackColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+        }
     }
 })
 
@@ -1394,6 +1545,7 @@ $runScanAction = {
     $btnOpenHtml.Enabled = $false
     $btnOpenDir.Enabled  = $false
     $btnRerun.Enabled    = $false
+    $btnInstall.Enabled  = $false
     $lv.Items.Clear()
     $progBar.Value = 5
     $txtAtt.Text = 'Running forensics-safe triage in background...'
@@ -1462,9 +1614,12 @@ $runScanAction = {
 
 $form.Add_FormClosing({
     $pollTimer.Stop()
+    if ($instTimer) { $instTimer.Stop() }
     try {
         if ($script:BgPowerShell) { $script:BgPowerShell.Stop(); $script:BgPowerShell.Dispose() }
         if ($script:BgRunspace)   { $script:BgRunspace.Close(); $script:BgRunspace.Dispose() }
+        if ($script:InstPS)       { $script:InstPS.Stop(); $script:InstPS.Dispose() }
+        if ($script:InstRS)       { $script:InstRS.Close(); $script:InstRS.Dispose() }
     } catch { $null = $_ }
 })
 
@@ -1488,6 +1643,177 @@ $btnOpenDir.Add_Click({
 })
 
 $btnRerun.Add_Click($runScanAction)
+
+# Background Patch Installer Timer & Action (Opt-In, Safety-Gated)
+$script:InstSync     = $null
+$script:InstPS       = $null
+$script:InstRS       = $null
+$script:InstHandle   = $null
+$instTimer           = New-Object System.Windows.Forms.Timer
+$instTimer.Interval  = 200
+
+$instTimer.Add_Tick({
+    if (-not $script:InstSync) { return }
+    $pct = [Math]::Min(100, [Math]::Max(0, [int]$script:InstSync.Percent))
+    if ($progBar.Value -ne $pct) { $progBar.Value = $pct }
+    if ($script:InstSync.Message -and ($lblStatus.Text -ne $script:InstSync.Message)) {
+        $lblStatus.Text = $script:InstSync.Message
+    }
+
+    if ($script:InstSync.Done) {
+        $instTimer.Stop()
+        try {
+            if ($script:InstPS -and $script:InstHandle) { $null = $script:InstPS.EndInvoke($script:InstHandle) }
+        } catch { $null = $_ }
+        try {
+            if ($script:InstPS) { $script:InstPS.Dispose() }
+            if ($script:InstRS) { $script:InstRS.Close(); $script:InstRS.Dispose() }
+        } catch { $null = $_ }
+        $script:InstPS     = $null
+        $script:InstRS     = $null
+        $script:InstHandle = $null
+
+        $btnRerun.Enabled    = $true
+        $btnCopy.Enabled     = $true
+        $btnOpenHtml.Enabled = (-not $NoFileOutput)
+        $btnOpenDir.Enabled  = (-not $NoFileOutput)
+
+        if ($script:InstSync.Error) {
+            [System.Windows.Forms.MessageBox]::Show("Patch installation encountered an error:`r`n$($script:InstSync.Error)", 'NemesIIS-Triage', 'OK', 'Error') | Out-Null
+            return
+        }
+
+        $ir = $script:InstSync.Result
+        $summaryLines = New-Object System.Collections.Generic.List[string]
+        if ($ir.Installed.Count -gt 0)   { $summaryLines.Add("Installed: $($ir.Installed -join ', ')") }
+        if ($ir.Failed.Count -gt 0)      { $summaryLines.Add("Failed: $($ir.Failed -join ', ')") }
+        if ($ir.CatalogOnly.Count -gt 0) {
+            $patchesDir = Join-Path $ScriptDir 'Patches'
+            $summaryLines.Add("Not found in local Patches\ or WSUS/Windows Update: $($ir.CatalogOnly -join ', ')")
+            $summaryLines.Add("Opening Microsoft Update Catalog for manual download. Tip: Save the .msu file(s) into '$patchesDir' for 1-click offline installs across all servers!")
+            foreach ($ckb in $ir.CatalogOnly) {
+                try { Start-Process "https://www.catalog.update.microsoft.com/Search.aspx?q=$ckb" } catch { $null = $_ }
+            }
+        }
+
+        if ($ir.Installed.Count -gt 0) {
+            $summaryLines.Add('')
+            $summaryLines.Add('A server restart is REQUIRED for the NemesIIS fix to take full effect.')
+            $summaryLines.Add('Do you want to restart this server NOW?')
+            $ans = [System.Windows.Forms.MessageBox]::Show(
+                ($summaryLines -join "`r`n"),
+                'Patch Installed — Restart Required',
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Question
+            )
+            if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Restart-Computer -Force
+                return
+            } else {
+                & $runScanAction
+                return
+            }
+        } elseif ($summaryLines.Count -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                ($summaryLines -join "`r`n"),
+                'Patch Lookup Summary',
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information
+            ) | Out-Null
+        }
+    }
+})
+
+$installAction = {
+    if (-not $btnInstall.Enabled -or -not $script:LatestResult) { return }
+    if ($script:LatestResult.HostIoCCount -gt 0) {
+        [System.Windows.Forms.MessageBox]::Show('Blocked: Host IoCs were detected. Do NOT patch until Incident Response clears this server.', 'Safety Gate Blocked', 'OK', 'Warning') | Out-Null
+        return
+    }
+    if (-not (Test-IsAdministrator)) {
+        [System.Windows.Forms.MessageBox]::Show('Administrator privileges are required to install Windows updates. Please launch via Run-NemesIIS-Triage.bat as Administrator.', 'Admin Required', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    $kbsText    = $script:LatestResult.MissingKBs -join ', '
+    $patchesDir = Join-Path $ScriptDir 'Patches'
+    $confirmMsg = @(
+        "Host IoC triage is CLEAN. Ready to install missing update(s): $kbsText",
+        '',
+        'Install order:',
+        "  1. Local offline .msu in '$patchesDir' (wusa.exe /quiet /norestart)",
+        '  2. Native WSUS / Windows Update (Microsoft.Update.Session)',
+        '  3. Fallback: Open Microsoft Update Catalog page in browser',
+        '',
+        'Before continuing, confirm this server is NOT waiting on third-party vendor approval.',
+        'The server will NOT restart automatically — you will be prompted after installation.',
+        '',
+        'Proceed now?'
+    ) -join "`r`n"
+
+    $confirm = [System.Windows.Forms.MessageBox]::Show($confirmMsg, 'Confirm Patch Installation', 'YesNo', 'Question')
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $btnInstall.Enabled  = $false
+    $btnRerun.Enabled    = $false
+    $btnCopy.Enabled     = $false
+    $btnOpenHtml.Enabled = $false
+    $btnOpenDir.Enabled  = $false
+    $progBar.Value       = 5
+    $lblStatus.Text      = "Starting patch installation for $kbsText..."
+
+    $script:InstSync = [hashtable]::Synchronized(@{
+        Percent = 5
+        Message = "Starting patch installation for $kbsText..."
+        Done    = $false
+        Result  = $null
+        Error   = $null
+    })
+
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $cmd = Get-Command -Name 'Install-MissingKBPackage' -CommandType Function -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($cmd.Name, $cmd.Definition)))
+    }
+
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('MissingKBs', $script:LatestResult.MissingKBs)
+    $rs.SessionStateProxy.SetVariable('PatchesDir', $patchesDir)
+    $rs.SessionStateProxy.SetVariable('InstSync',   $script:InstSync)
+
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        $ErrorActionPreference = 'Continue'
+        try {
+            $cb = {
+                param($pct, $msg)
+                $InstSync.Percent = $pct
+                $InstSync.Message = $msg
+            }
+            $InstSync.Result = Install-MissingKBPackage -MissingKBs $MissingKBs -PatchesDir $PatchesDir -ProgressCallback $cb
+        } catch {
+            $InstSync.Error = $_.Exception.Message
+        } finally {
+            $InstSync.Done = $true
+        }
+    })
+
+    $script:InstRS     = $rs
+    $script:InstPS     = $ps
+    $script:InstHandle = $ps.BeginInvoke()
+    $instTimer.Start()
+}
+
+$btnInstall.Add_Click($installAction)
+
+# Double-clicking the Step 3 row in ListView also triggers the safety-gated installer
+$lv.Add_DoubleClick({
+    if ($lv.SelectedItems.Count -gt 0 -and $lv.SelectedItems[0].Text -eq 'Step 3' -and $btnInstall.Enabled) {
+        & $installAction
+    }
+})
 
 $form.Add_Shown({
     $form.Activate()

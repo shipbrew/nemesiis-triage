@@ -1,5 +1,8 @@
-# Generated triage reports (never commit host data!)
+# Generated triage reports & local offline patch packages (never commit host data or binaries!)
 Reports/
+Patches/
+*.msu
+*.cab
 *.html
 *.csv
 *.json

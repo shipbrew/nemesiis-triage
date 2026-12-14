@@ -31,6 +31,11 @@
 - **Zero Dependencies & Plaintext**: Single native Windows PowerShell 5.1+ `.ps1` script — no compiled `.exe`, works offline, with optional external [`iocs.json`](iocs.json) for rapid campaign IoC updates.
 - **Dual-CVE Patch Verification + Supersession Logic**: Checks both the **Dec 8 `.NET Framework` updates (`CVE-2026-142748`)** and **Dec 10 Windows OOB updates (`CVE-2026-105519`)** across `Get-HotFix`, CBS Registry, and Uninstall keys — and correctly handles **Windows Server 2016 `KB5134786` being superseded by `KB5143581`**.
 - **ASP.NET Static `machineKey` Exposure Check**: Per post-exploitation guidance from CrowdStrike and CISA, flags `web.config` and `machine.config` files containing static/hardcoded `validationKey` or `decryptionKey` values that require rotation if exposed pre-patch (**never logs or displays key values**).
+- **Optional Safety-Gated 1-Click Patch Installer (`v1.2.0`)**: Strictly read-only by default. Only when **Host IoCs = 0** and missing KBs exist, the **Install Missing KBs** button (or double-clicking the Step 3 row) unlocks a 3-tier installer:
+  1. **Offline `Patches\*.msu`** (pre-stage `.msu` files once on your share for instant `wusa.exe /quiet /norestart` deployment across all servers)
+  2. **Native Windows Update / WSUS COM API** (`Microsoft.Update.Session`)
+  3. **Microsoft Update Catalog Fallback** (opens the exact KB search page for OOB patches not yet synced to WSUS)
+  - Never auto-restarts — prompts **Yes / No** after installation completes.
 - **Instant Multi-Host Reporting**: Exports a clean per-server **HTML report**, structured **JSON** (for SIEM ingestion), copy-ready **Ticket Attestation** text, and automatically appends one row per host to a central **`NemesIIS_Summary.csv`**.
 
 ---
