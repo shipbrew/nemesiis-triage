@@ -1653,7 +1653,7 @@ Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "NemesIIS-Triage v$ToolVersion — CVE-2026-142748 & CVE-2026-105519 (Read-Only)"
-$form.Size = New-Object System.Drawing.Size(1000, 760)
+$form.Size = New-Object System.Drawing.Size(1000, 796)
 $form.MinimumSize = New-Object System.Drawing.Size(880, 620)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
@@ -1743,10 +1743,10 @@ $btnInstall.Enabled = $false
 
 $btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun, $btnInstall))
 
-# Compact 1-line Patch Folder Bar (supports local path or UNC share, e.g. \\FileServer\Patches)
+# Compact 1-line Patch Folder Bar (supports dropdown presets, Browse..., or manual UNC path)
 $patchBarPanel = New-Object System.Windows.Forms.Panel
+$patchBarPanel.Size = New-Object System.Drawing.Size(984, 36)
 $patchBarPanel.Dock = 'Bottom'
-$patchBarPanel.Height = 36
 $patchBarPanel.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 
 $lblPatchDir = New-Object System.Windows.Forms.Label
@@ -1755,16 +1755,23 @@ $lblPatchDir.UseMnemonic = $false
 $lblPatchDir.AutoSize = $true
 $lblPatchDir.Location = New-Object System.Drawing.Point(16, 9)
 
-$txtPatchDir = New-Object System.Windows.Forms.TextBox
-$txtPatchDir.Text = $PatchesDir
+$txtPatchDir = New-Object System.Windows.Forms.ComboBox
+$txtPatchDir.DropDownStyle = 'DropDown'
 $txtPatchDir.Location = New-Object System.Drawing.Point(188, 6)
-$txtPatchDir.Size = New-Object System.Drawing.Size(682, 24)
+$txtPatchDir.Size = New-Object System.Drawing.Size(686, 24)
 $txtPatchDir.Anchor = 'Top, Left, Right'
+$presetPatchDirs = @(
+    $PatchesDir,
+    (Join-Path $env:TEMP 'NemesIIS-Patches'),
+    'C:\Patches\NemesIIS'
+) | Select-Object -Unique
+foreach ($pd in $presetPatchDirs) { [void]$txtPatchDir.Items.Add($pd) }
+$txtPatchDir.Text = $PatchesDir
 
 $btnBrowsePatch = New-Object System.Windows.Forms.Button
 $btnBrowsePatch.Text = "Browse..."
-$btnBrowsePatch.Size = New-Object System.Drawing.Size(84, 25)
-$btnBrowsePatch.Location = New-Object System.Drawing.Point(878, 5)
+$btnBrowsePatch.Size = New-Object System.Drawing.Size(86, 25)
+$btnBrowsePatch.Location = New-Object System.Drawing.Point(882, 5)
 $btnBrowsePatch.Anchor = 'Top, Right'
 
 $btnBrowsePatch.Add_Click({
@@ -1772,6 +1779,9 @@ $btnBrowsePatch.Add_Click({
     $fbd.Description = 'Select local or UNC folder for offline .msu patches (Tier 1 cache & Tier 3 download target)'
     if ($txtPatchDir.Text -and (Test-Path $txtPatchDir.Text)) { $fbd.SelectedPath = $txtPatchDir.Text }
     if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        if (-not $txtPatchDir.Items.Contains($fbd.SelectedPath)) {
+            [void]$txtPatchDir.Items.Add($fbd.SelectedPath)
+        }
         $txtPatchDir.Text = $fbd.SelectedPath
     }
     $fbd.Dispose()

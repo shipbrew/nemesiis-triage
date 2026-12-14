@@ -10,9 +10,11 @@
 
 ---
 
-## 📸 Screenshots & Workflow at a Glance (`v1.3.0`)
+## 📸 Screenshots & Workflow at a Glance (`v1.4.0`)
 
-### 1. Action Required — Host IoCs Clean, 1-Click Patch Installer Unlocked
+### 1. Action Required — Host IoCs Clean, Selectable Patch Folder & 1-Click Installer Unlocked
+*Pick from preset local/temp paths, click **Browse...**, or paste any UNC share (`\\FileServer\Share\Patches`) directly in the Patch Folder bar.*
+
 ![NemesIIS-Triage Action Required GUI](docs/gui-action-required.png)
 
 ### 2. Post-Install Restart Prompt — Safe After-Hours Deferral (`No` by Default)
