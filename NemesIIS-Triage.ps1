@@ -1175,11 +1175,6 @@ function Install-MissingKBPackage {
         [scriptblock]$ProgressCallback
     )
 
-    $reportInst = {
-        param([int]$Pct, [string]$Msg)
-        if ($ProgressCallback) { & $ProgressCallback $Pct $Msg }
-    }
-
     $installed = New-Object System.Collections.Generic.List[string]
     $failed    = New-Object System.Collections.Generic.List[string]
     $catalog   = New-Object System.Collections.Generic.List[string]
@@ -1195,7 +1190,7 @@ function Install-MissingKBPackage {
         }
 
         if ($msuFile) {
-            & $reportInst ([Math]::Min(45, 10 + ($idx * 15))) "Tier 1 (Offline): Installing $kb from $($msuFile.Name)..."
+            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 10 + ($idx * 15))) "Tier 1 (Offline): Installing $kb from $($msuFile.Name)..." }
             try {
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
                 # Exit codes: 0 = Success, 3010 = Success (Reboot Required), 2359302 = Already Installed
@@ -1214,7 +1209,7 @@ function Install-MissingKBPackage {
 
     # Tier 2: Native Windows Update / WSUS COM API for remaining KBs
     if ($remaining.Count -gt 0) {
-        & $reportInst 55 "Tier 2 (WSUS / Windows Update): Searching for $($remaining -join ', ')..."
+        if ($ProgressCallback) { & $ProgressCallback 55 "Tier 2 (WSUS / Windows Update): Searching for $($remaining -join ', ')..." }
         try {
             $session  = New-Object -ComObject Microsoft.Update.Session
             $searcher = $session.CreateUpdateSearcher()
@@ -1239,12 +1234,12 @@ function Install-MissingKBPackage {
             }
 
             if ($toInstall.Count -gt 0) {
-                & $reportInst 72 "Downloading $($toInstall.Count) update(s) from WSUS / Windows Update..."
+                if ($ProgressCallback) { & $ProgressCallback 72 "Downloading $($toInstall.Count) update(s) from WSUS / Windows Update..." }
                 $downloader = $session.CreateUpdateDownloader()
                 $downloader.Updates = $toInstall
                 $null = $downloader.Download()
 
-                & $reportInst 86 "Installing $($toInstall.Count) update(s) (no auto-reboot)..."
+                if ($ProgressCallback) { & $ProgressCallback 86 "Installing $($toInstall.Count) update(s) (no auto-reboot)..." }
                 $installer = $session.CreateUpdateInstaller()
                 $installer.Updates = $toInstall
                 $instRes = $installer.Install()
@@ -1268,7 +1263,7 @@ function Install-MissingKBPackage {
         }
     }
 
-    & $reportInst 100 'Patch installation step finished.'
+    if ($ProgressCallback) { & $ProgressCallback 100 'Patch installation step finished.' }
 
     return [PSCustomObject]@{
         Installed   = @($installed)
