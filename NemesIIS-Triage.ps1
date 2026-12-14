@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.4.0'
+$ToolVersion = '1.4.1'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
@@ -1432,6 +1432,45 @@ function Resolve-MicrosoftCatalogUrl {
     return @($validUrls)
 }
 
+function Test-MicrosoftMsuPackage {
+    <#
+    .SYNOPSIS
+        Verifies a downloaded .msu package is complete and authentically signed by Microsoft:
+          1. If the official filename embeds a 40-char SHA-1 suffix (_<40hex>.msu), verifies SHA-1 matches.
+          2. Verifies Microsoft Authenticode signature is Valid.
+    #>
+    param([Parameter(Mandatory)][string]$FilePath)
+
+    if (-not (Test-Path $FilePath)) {
+        return [PSCustomObject]@{ Valid = $false; Incomplete = $true; Reason = 'File not found' }
+    }
+
+    $fname = Split-Path -Leaf $FilePath
+    if ($fname -match '_([0-9a-fA-F]{40})\.msu$') {
+        $expectedSha1 = $Matches[1].ToLower()
+        try {
+            $actualSha1 = (Get-FileHash -Path $FilePath -Algorithm SHA1 -ErrorAction Stop).Hash.ToLower()
+            if ($actualSha1 -ne $expectedSha1) {
+                return [PSCustomObject]@{ Valid = $false; Incomplete = $true; Reason = "Incomplete/corrupted download (SHA-1 mismatch)" }
+            }
+        } catch {
+            return [PSCustomObject]@{ Valid = $false; Incomplete = $true; Reason = "Hash error: $($_.Exception.Message)" }
+        }
+    }
+
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $FilePath -ErrorAction Stop
+        $sigSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+        if ($sig.Status -eq 'Valid' -and ($sigSubject -match 'Microsoft')) {
+            return [PSCustomObject]@{ Valid = $true; Incomplete = $false; Reason = 'Valid Microsoft Signature' }
+        }
+        $isInc = ($sig.Status -eq 'UnknownError')
+        return [PSCustomObject]@{ Valid = $false; Incomplete = $isInc; Reason = "Invalid or non-Microsoft signature ($($sig.Status))" }
+    } catch {
+        return [PSCustomObject]@{ Valid = $false; Incomplete = $true; Reason = $_.Exception.Message }
+    }
+}
+
 function Install-MissingKBPackage {
     <#
     .SYNOPSIS
@@ -1463,12 +1502,16 @@ function Install-MissingKBPackage {
         }
 
         if ($msuFile) {
-            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(35, 10 + ($idx * 10))) "Tier 1 (Offline): Verifying Microsoft signature & installing $kb from $($msuFile.Name)..." }
+            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(35, 10 + ($idx * 10))) "Tier 1 (Offline): Verifying integrity & Microsoft signature on $($msuFile.Name)..." }
             try {
-                $sig = Get-AuthenticodeSignature -FilePath $msuFile.FullName -ErrorAction Stop
-                $sigSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
-                if ($sig.Status -ne 'Valid' -or ($sigSubject -notmatch 'Microsoft')) {
-                    $failed.Add("$kb (REJECTED: invalid or non-Microsoft signature on $($msuFile.Name): $($sig.Status))")
+                $ver = Test-MicrosoftMsuPackage -FilePath $msuFile.FullName
+                if (-not $ver.Valid) {
+                    if ($ver.Incomplete) {
+                        # Incomplete/truncated cached .msu -> fall through to Tier 2/3 to resume/redownload cleanly
+                        $remaining.Add($kb)
+                        continue
+                    }
+                    $failed.Add("$kb (REJECTED: $($ver.Reason) on $($msuFile.Name))")
                     continue
                 }
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
@@ -1583,12 +1626,11 @@ function Install-MissingKBPackage {
                         Invoke-WebRequest -Uri $u -OutFile $target -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
                     }
 
-                    # Mandatory Microsoft Authenticode verification
-                    $sig = Get-AuthenticodeSignature -FilePath $target -ErrorAction Stop
-                    $sigSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
-                    if ($sig.Status -ne 'Valid' -or ($sigSubject -notmatch 'Microsoft')) {
+                    # Mandatory SHA-1 integrity + Microsoft Authenticode verification
+                    $ver = Test-MicrosoftMsuPackage -FilePath $target
+                    if (-not $ver.Valid) {
                         Remove-Item -Path $target -Force -ErrorAction SilentlyContinue
-                        throw "Invalid or non-Microsoft signature ($($sig.Status))"
+                        throw $ver.Reason
                     }
 
                     if ($fname -match $kb) { $mainMsuPath = $target }
@@ -2175,7 +2217,7 @@ $installAction = {
     })
 
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-    foreach ($fn in @('Resolve-MicrosoftCatalogUrl', 'Install-MissingKBPackage')) {
+    foreach ($fn in @('Resolve-MicrosoftCatalogUrl', 'Test-MicrosoftMsuPackage', 'Install-MissingKBPackage')) {
         $cmd = Get-Command -Name $fn -CommandType Function -ErrorAction SilentlyContinue
         if ($cmd) {
             $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($cmd.Name, $cmd.Definition)))
