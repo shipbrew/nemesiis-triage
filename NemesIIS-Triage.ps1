@@ -43,7 +43,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.1.0'
+$ToolVersion = '1.1.1'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
@@ -397,7 +397,8 @@ function Search-LogsForPatterns {
 function Find-HistoricalW3wpSpawns {
     <#
     .SYNOPSIS
-        Hunts historical w3wp.exe suspicious child process creation in:
+        Fast historical w3wp.exe suspicious child process hunt using native EventRecord.Properties
+        (avoids slow per-event XML serialization):
           - Windows Security Event Log (Event ID 4688)
           - Microsoft-Windows-Sysmon/Operational (Event ID 1)
     #>
@@ -415,21 +416,19 @@ function Find-HistoricalW3wpSpawns {
             LogName   = 'Security'
             Id        = 4688
             StartTime = $CutoffDate
-        } -MaxEvents 4000 -ErrorAction Stop)
+        } -MaxEvents 1500 -ErrorAction Stop)
         $sourcesChecked.Add("Security 4688 ($($ev4688.Count) events)")
         foreach ($e in $ev4688) {
             try {
-                $xml = [xml]$e.ToXml()
-                $data = @{}
-                foreach ($d in $xml.Event.EventData.Data) {
-                    if ($d.Name) { $data[$d.Name] = [string]$d.'#text' }
-                }
-                $parent = $data['ParentProcessName']
-                $child  = $data['NewProcessName']
-                if ($parent -and ($parent -match '\\w3wp\.exe$')) {
+                # Fast pre-filter on raw properties without ToXml()
+                $props = $e.Properties
+                if (-not $props -or $props.Count -lt 14) { continue }
+                $parent = [string]$props[13].Value
+                if ($parent -and ($parent.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase))) {
+                    $child = [string]$props[5].Value
                     $childLeaf = if ($child) { [System.IO.Path]::GetFileName($child).ToLower() } else { '' }
                     if ($SuspiciousChildren -contains $childLeaf) {
-                        $cmd = if ($data['CommandLine']) { $data['CommandLine'] } else { '(CommandLine auditing disabled)' }
+                        $cmd = if ($props.Count -gt 8 -and $props[8].Value) { [string]$props[8].Value } else { '(CommandLine auditing disabled)' }
                         $hits.Add("[Security 4688] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Parent=w3wp.exe | Child=$childLeaf | Cmd=$cmd")
                     }
                 }
@@ -446,21 +445,18 @@ function Find-HistoricalW3wpSpawns {
             LogName   = 'Microsoft-Windows-Sysmon/Operational'
             Id        = 1
             StartTime = $CutoffDate
-        } -MaxEvents 4000 -ErrorAction Stop)
+        } -MaxEvents 1500 -ErrorAction Stop)
         $sourcesChecked.Add("Sysmon 1 ($($evSysmon.Count) events)")
         foreach ($e in $evSysmon) {
             try {
-                $xml = [xml]$e.ToXml()
-                $data = @{}
-                foreach ($d in $xml.Event.EventData.Data) {
-                    if ($d.Name) { $data[$d.Name] = [string]$d.'#text' }
-                }
-                $parent = $data['ParentImage']
-                $child  = $data['Image']
-                if ($parent -and ($parent -match '\\w3wp\.exe$')) {
+                $props = $e.Properties
+                if (-not $props -or $props.Count -lt 21) { continue }
+                $parent = [string]$props[20].Value
+                if ($parent -and ($parent.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase))) {
+                    $child = [string]$props[4].Value
                     $childLeaf = if ($child) { [System.IO.Path]::GetFileName($child).ToLower() } else { '' }
                     if ($SuspiciousChildren -contains $childLeaf) {
-                        $cmd = if ($data['CommandLine']) { $data['CommandLine'] } else { '' }
+                        $cmd = if ($props.Count -gt 10 -and $props[10].Value) { [string]$props[10].Value } else { '' }
                         $hits.Add("[Sysmon 1] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Parent=w3wp.exe | Child=$childLeaf | Cmd=$cmd")
                     }
                 }
@@ -1309,29 +1305,50 @@ $form.Controls.Add($bannerPanel)
 
 $script:LatestResult = $null
 $script:LatestOutput = $null
+$script:BgPowerShell = $null
+$script:BgRunspace   = $null
+$script:BgHandle     = $null
+$script:SyncState    = $null
 
-$runScanAction = {
-    $btnCopy.Enabled = $false
-    $btnOpenHtml.Enabled = $false
-    $btnOpenDir.Enabled = $false
-    $btnRerun.Enabled = $false
-    $lv.Items.Clear()
-    $txtAtt.Text = 'Running triage...'
-    $bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
-    $lblBannerSub.Text = 'Scanning server... please wait.'
-    [System.Windows.Forms.Application]::DoEvents()
+$pollTimer = New-Object System.Windows.Forms.Timer
+$pollTimer.Interval = 150
 
-    $cb = {
-        param($pct, $msg)
-        $progBar.Value = [Math]::Min(100, [Math]::Max(0, $pct))
-        $lblStatus.Text = $msg
-        [System.Windows.Forms.Application]::DoEvents()
+$pollTimer.Add_Tick({
+    if (-not $script:SyncState) { return }
+
+    $pct = [Math]::Min(100, [Math]::Max(0, [int]$script:SyncState.Percent))
+    if ($progBar.Value -ne $pct) { $progBar.Value = $pct }
+    if ($script:SyncState.Message -and ($lblStatus.Text -ne $script:SyncState.Message)) {
+        $lblStatus.Text = $script:SyncState.Message
     }
 
-    try {
-        $script:LatestResult = Invoke-NemesIISTriage -ProgressCallback $cb -DemoMode:$Demo
-        $script:LatestOutput = Export-TriageReports -Result $script:LatestResult -TargetDir $OutputDir
+    if ($script:SyncState.Done) {
+        $pollTimer.Stop()
+        try {
+            if ($script:BgPowerShell -and $script:BgHandle) {
+                $null = $script:BgPowerShell.EndInvoke($script:BgHandle)
+            }
+        } catch { $null = $_ }
+        try {
+            if ($script:BgPowerShell) { $script:BgPowerShell.Dispose() }
+            if ($script:BgRunspace)   { $script:BgRunspace.Close(); $script:BgRunspace.Dispose() }
+        } catch { $null = $_ }
+        $script:BgPowerShell = $null
+        $script:BgRunspace   = $null
+        $script:BgHandle     = $null
 
+        if ($script:SyncState.Error) {
+            $bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
+            $lblBannerSub.Text = "Error during triage: $($script:SyncState.Error)"
+            $lblStatus.Text = 'Failed.'
+            $btnRerun.Enabled = $true
+            return
+        }
+
+        $script:LatestResult = $script:SyncState.Result
+        $script:LatestOutput = $script:SyncState.Output
+
+        $lv.BeginUpdate()
         foreach ($c in $script:LatestResult.Checks) {
             $item = New-Object System.Windows.Forms.ListViewItem($c.Step)
             [void]$item.SubItems.Add($c.Name)
@@ -1345,6 +1362,7 @@ $runScanAction = {
             }
             [void]$lv.Items.Add($item)
         }
+        $lv.EndUpdate()
 
         $bannerPanel.BackColor = switch ($script:LatestResult.OverallStatus) {
             'SUSPECTED_COMPROMISE' { [System.Drawing.Color]::FromArgb(220, 38, 38) }
@@ -1364,17 +1382,91 @@ $runScanAction = {
             "Done! HTML/JSON saved & CSV updated in: $OutputDir"
         }
 
-        $btnCopy.Enabled = $true
+        $btnCopy.Enabled     = $true
         $btnOpenHtml.Enabled = (-not $NoFileOutput)
         $btnOpenDir.Enabled  = (-not $NoFileOutput)
         $btnRerun.Enabled    = $true
-    } catch {
-        $bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
-        $lblBannerSub.Text = "Error during triage: $($_.Exception.Message)"
-        $lblStatus.Text = "Failed."
-        $btnRerun.Enabled = $true
     }
+})
+
+$runScanAction = {
+    $btnCopy.Enabled     = $false
+    $btnOpenHtml.Enabled = $false
+    $btnOpenDir.Enabled  = $false
+    $btnRerun.Enabled    = $false
+    $lv.Items.Clear()
+    $progBar.Value = 5
+    $txtAtt.Text = 'Running forensics-safe triage in background...'
+    $bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+    $lblBannerSub.Text = 'Scanning server in background... window stays responsive.'
+    $lblStatus.Text = 'Initializing background scan...'
+
+    $script:SyncState = [hashtable]::Synchronized(@{
+        Percent = 5
+        Message = 'Initializing background scan...'
+        Done    = $false
+        Result  = $null
+        Output  = $null
+        Error   = $null
+    })
+
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $exportFuncs = @(
+        'Test-IsAdministrator', 'ConvertTo-HtmlSafe', 'Protect-CsvCell', 'Read-XmlSafe',
+        'Get-DotNetVersionInfo', 'Get-ServerVersionCategory', 'Get-RequiredKBs', 'Get-InstalledKBMap',
+        'Test-PendingReboot', 'Get-IISDirectories', 'Search-LogsForPatterns', 'Find-HistoricalW3wpSpawns',
+        'Find-StaticAspNetMachineKeys', 'Get-DemoAuditResult', 'Invoke-NemesIISTriage', 'Export-TriageReports'
+    )
+    foreach ($fn in $exportFuncs) {
+        $cmd = Get-Command -Name $fn -CommandType Function -ErrorAction SilentlyContinue
+        if ($cmd) {
+            $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($cmd.Name, $cmd.Definition)))
+        }
+    }
+
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('IoCConfig',    $IoCConfig)
+    $rs.SessionStateProxy.SetVariable('ToolVersion',  $ToolVersion)
+    $rs.SessionStateProxy.SetVariable('NoFileOutput', $NoFileOutput)
+    $rs.SessionStateProxy.SetVariable('OutputDir',    $OutputDir)
+    $rs.SessionStateProxy.SetVariable('DemoMode',     $Demo)
+    $rs.SessionStateProxy.SetVariable('SyncState',    $script:SyncState)
+
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+        $ErrorActionPreference = 'Continue'
+        try {
+            $cb = {
+                param($pct, $msg)
+                $SyncState.Percent = $pct
+                $SyncState.Message = $msg
+            }
+            $res = Invoke-NemesIISTriage -ProgressCallback $cb -DemoMode:$DemoMode
+            $out = Export-TriageReports -Result $res -TargetDir $OutputDir
+            $SyncState.Result = $res
+            $SyncState.Output = $out
+        } catch {
+            $SyncState.Error = $_.Exception.Message
+        } finally {
+            $SyncState.Done = $true
+        }
+    })
+
+    $script:BgRunspace   = $rs
+    $script:BgPowerShell = $ps
+    $script:BgHandle     = $ps.BeginInvoke()
+    $pollTimer.Start()
 }
+
+$form.Add_FormClosing({
+    $pollTimer.Stop()
+    try {
+        if ($script:BgPowerShell) { $script:BgPowerShell.Stop(); $script:BgPowerShell.Dispose() }
+        if ($script:BgRunspace)   { $script:BgRunspace.Close(); $script:BgRunspace.Dispose() }
+    } catch { $null = $_ }
+})
 
 $btnCopy.Add_Click({
     if ($txtAtt.Text) {
