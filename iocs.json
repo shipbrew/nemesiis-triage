@@ -1,5 +1,5 @@
 {
-  "_comment": "Optional external IoC definitions for NemesIIS-Triage. If present alongside NemesIIS-Triage.ps1, these override built-in defaults.",
+  "_comment": "External IoC definitions for NemesIIS-Triage v1.3.0 (CVE-2026-142748 & CVE-2026-105519). If present alongside NemesIIS-Triage.ps1, these override built-in defaults.",
   "DefenderCutoffDate": "2026-12-02T00:00:00",
   "WebshellCutoffDate": "2026-12-08T00:00:00",
   "ProcessLogCutoffDate": "2026-12-08T00:00:00",
@@ -7,6 +7,10 @@
     ".aspx",
     ".ashx",
     ".asmx"
+  ],
+  "RansomwareExtensions": [
+    ".sorry",
+    ".rox"
   ],
   "TempDirectories": [
     "C:\\Windows\\Temp",
@@ -16,15 +20,23 @@
   "TempExactFilenames": [
     "svc.exe",
     "winsvc.exe",
+    "v8agent.exe",
     "p.ps1",
-    "s.b64"
+    "s.b64",
+    "avkiller_2d.zip",
+    "winmm.dll"
   ],
   "TempPrefixRegex": "^o_",
+  "KnownMaliciousSHA256": [
+    "958313a5d79f9746dfc993f86b27f14a5b1afde8828c4ce6b1a250317eb2a93e",
+    "64e12790ce9c2034a88f5ab07bbce5ff7f44a0709e06b908a52df239b0ab8cdb"
+  ],
   "SuspiciousTasks": [
     "WinComponent",
     "WinUpdate",
     "WinWatchdog"
   ],
+  "SuspiciousRunRegex": "WinComponent|WinUpdate|WinWatchdog|winsvc|v8agent",
   "LogExploitPatterns": [
     "NEMESIIS",
     "%E2%80%9C",
@@ -32,7 +44,10 @@
     "%E2%80%A8",
     "%25E2%2580%259C",
     "%25E2%2580%259D",
-    "%25E2%2580%25A8"
+    "%25E2%2580%25A8",
+    "/.../",
+    "WinSxS",
+    "/(X("
   ],
   "SuspiciousW3wpChilds": [
     "cmd.exe",
@@ -40,6 +55,11 @@
     "pwsh.exe",
     "certutil.exe",
     "bitsadmin.exe",
-    "rundll32.exe"
+    "rundll32.exe",
+    "whoami.exe",
+    "hostname.exe",
+    "ipconfig.exe",
+    "cscript.exe",
+    "wscript.exe"
   ]
 }

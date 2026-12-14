@@ -43,7 +43,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.2.1'
+$ToolVersion = '1.3.0'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
@@ -55,12 +55,18 @@ $IoCConfig = [ordered]@{
     WebshellCutoffDate   = [datetime]'2026-12-08 00:00:00'
     ProcessLogCutoffDate = [datetime]'2026-12-08 00:00:00'
     WebshellExtensions   = @('.aspx', '.ashx', '.asmx')
+    RansomwareExtensions = @('.sorry', '.rox')
     TempDirectories      = @('C:\Windows\Temp', 'C:\ProgramData', 'C:\Users\Public')
-    TempExactFilenames   = @('svc.exe', 'winsvc.exe', 'p.ps1', 's.b64')
+    TempExactFilenames   = @('svc.exe', 'winsvc.exe', 'v8agent.exe', 'p.ps1', 's.b64', 'avkiller_2d.zip', 'winmm.dll')
     TempPrefixRegex      = '^o_'
+    KnownMaliciousSHA256 = @(
+        '958313a5d79f9746dfc993f86b27f14a5b1afde8828c4ce6b1a250317eb2a93e',
+        '64e12790ce9c2034a88f5ab07bbce5ff7f44a0709e06b908a52df239b0ab8cdb'
+    )
     SuspiciousTasks      = @('WinComponent', 'WinUpdate', 'WinWatchdog')
-    LogExploitPatterns   = @('NEMESIIS', '%E2%80%9C', '%E2%80%9D', '%E2%80%A8', '%25E2%2580%259C', '%25E2%2580%259D', '%25E2%2580%25A8')
-    SuspiciousW3wpChilds = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'certutil.exe', 'bitsadmin.exe', 'rundll32.exe')
+    SuspiciousRunRegex   = 'WinComponent|WinUpdate|WinWatchdog|winsvc|v8agent'
+    LogExploitPatterns   = @('NEMESIIS', '%E2%80%9C', '%E2%80%9D', '%E2%80%A8', '%25E2%2580%259C', '%25E2%2580%259D', '%25E2%2580%25A8', '/.../', 'WinSxS', '/(X(')
+    SuspiciousW3wpChilds = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'certutil.exe', 'bitsadmin.exe', 'rundll32.exe', 'whoami.exe', 'hostname.exe', 'ipconfig.exe', 'cscript.exe', 'wscript.exe')
 }
 
 $defaultIocJson = Join-Path $ScriptDir 'iocs.json'
@@ -72,10 +78,13 @@ if ($activeIocPath -and (Test-Path $activeIocPath)) {
         if ($ext.WebshellCutoffDate)   { $IoCConfig.WebshellCutoffDate   = [datetime]$ext.WebshellCutoffDate }
         if ($ext.ProcessLogCutoffDate) { $IoCConfig.ProcessLogCutoffDate = [datetime]$ext.ProcessLogCutoffDate }
         if ($ext.WebshellExtensions)   { $IoCConfig.WebshellExtensions   = @($ext.WebshellExtensions) }
+        if ($ext.RansomwareExtensions) { $IoCConfig.RansomwareExtensions = @($ext.RansomwareExtensions) }
         if ($ext.TempDirectories)      { $IoCConfig.TempDirectories      = @($ext.TempDirectories) }
         if ($ext.TempExactFilenames)   { $IoCConfig.TempExactFilenames   = @($ext.TempExactFilenames) }
         if ($ext.TempPrefixRegex)      { $IoCConfig.TempPrefixRegex      = [string]$ext.TempPrefixRegex }
+        if ($ext.KnownMaliciousSHA256) { $IoCConfig.KnownMaliciousSHA256 = @($ext.KnownMaliciousSHA256 | ForEach-Object { ([string]$_).ToLower() }) }
         if ($ext.SuspiciousTasks)      { $IoCConfig.SuspiciousTasks      = @($ext.SuspiciousTasks) }
+        if ($ext.SuspiciousRunRegex)   { $IoCConfig.SuspiciousRunRegex   = [string]$ext.SuspiciousRunRegex }
         if ($ext.LogExploitPatterns)   { $IoCConfig.LogExploitPatterns   = @($ext.LogExploitPatterns) }
         if ($ext.SuspiciousW3wpChilds) { $IoCConfig.SuspiciousW3wpChilds = @($ext.SuspiciousW3wpChilds) }
     } catch {
@@ -545,6 +554,70 @@ function Find-StaticAspNetMachineKeys {
     }
 }
 
+function Find-PersistenceArtifact {
+    <#
+    .SYNOPSIS
+        Checks Registry Run keys for NemesIIS/FleetAgent persistence names and
+        Windows Security Event Log for newly created users (4720) or local group additions (4732).
+    #>
+    param(
+        [datetime]$CutoffDate,
+        [string]$RunKeyRegex
+    )
+
+    $runKeyHits  = New-Object System.Collections.Generic.List[string]
+    $accountHits = New-Object System.Collections.Generic.List[string]
+
+    $runPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    )
+    foreach ($rp in $runPaths) {
+        if (-not (Test-Path $rp)) { continue }
+        try {
+            $item = Get-ItemProperty -Path $rp -ErrorAction Stop
+            foreach ($prop in $item.PSObject.Properties) {
+                if ($prop.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider')) { continue }
+                $val = [string]$prop.Value
+                if (($prop.Name -match $RunKeyRegex) -or ($val -match $RunKeyRegex)) {
+                    $runKeyHits.Add("[RunKey] $rp\$($prop.Name) = $val")
+                }
+            }
+        } catch { $null = $_ }
+    }
+
+    try {
+        $evts = @(Get-WinEvent -FilterHashtable @{
+            LogName   = 'Security'
+            Id        = @(4720, 4732)
+            StartTime = $CutoffDate
+        } -MaxEvents 500 -ErrorAction Stop)
+        foreach ($e in $evts) {
+            try {
+                $props = $e.Properties
+                if ($e.Id -eq 4720 -and $props.Count -ge 5) {
+                    $newUser = [string]$props[0].Value
+                    $actor   = [string]$props[4].Value
+                    $accountHits.Add("[Event 4720 User Created] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | User=$newUser | By=$actor")
+                } elseif ($e.Id -eq 4732 -and $props.Count -ge 7) {
+                    $group = [string]$props[2].Value
+                    if ($group -match 'Administrators|Remote Desktop Users') {
+                        $memberSid = [string]$props[0].Value
+                        $actor     = [string]$props[6].Value
+                        $accountHits.Add("[Event 4732 Group Add] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Group=$group | Member=$memberSid | By=$actor")
+                    }
+                }
+            } catch { $null = $_ }
+        }
+    } catch { $null = $_ }
+
+    return [PSCustomObject]@{
+        RunKeyHits  = @($runKeyHits)
+        AccountHits = @($accountHits)
+    }
+}
+
 #endregion
 
 #region Demo Data Generator
@@ -776,26 +849,28 @@ function Invoke-NemesIISTriage {
                 -Summary "No Defender detections since 2 Dec 2026. $defNote".Trim()
         }
 
-        # 2.2 Web Folders
-        Write-ProgressUpdate 30 'Step 2.2: Checking IIS web folders for recent .aspx/.ashx/.asmx (>= 8 Dec)...'
+        # 2.2 Web Folders (recent .aspx/.ashx/.asmx + ransomware .sorry/.rox extensions)
+        Write-ProgressUpdate 30 'Step 2.2: Checking IIS web folders for recent webshells & ransomware extensions...'
         $webCutoff   = $IoCConfig.WebshellCutoffDate
         $iisDirs     = Get-IISDirectories
         $webFindings = New-Object System.Collections.Generic.List[string]
         foreach ($root in $iisDirs.WebRoots) {
             try {
                 Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
-                    ($IoCConfig.WebshellExtensions -contains $_.Extension.ToLower()) -and
-                    ($_.CreationTime -ge $webCutoff -or $_.LastWriteTime -ge $webCutoff)
+                    $extLow = $_.Extension.ToLower()
+                    ($IoCConfig.RansomwareExtensions -contains $extLow) -or
+                    (($IoCConfig.WebshellExtensions -contains $extLow) -and ($_.CreationTime -ge $webCutoff -or $_.LastWriteTime -ge $webCutoff))
                 } | ForEach-Object {
-                    $webFindings.Add("$($_.FullName) | Created=$($_.CreationTime.ToString('yyyy-MM-dd HH:mm')) | Modified=$($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) | Size=$($_.Length)B")
+                    $tag = if ($IoCConfig.RansomwareExtensions -contains $_.Extension.ToLower()) { '[RANSOMWARE EXT] ' } else { '' }
+                    $webFindings.Add("$tag$($_.FullName) | Created=$($_.CreationTime.ToString('yyyy-MM-dd HH:mm')) | Modified=$($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) | Size=$($_.Length)B")
                 }
             } catch { $null = $_ }
         }
 
         if ($webFindings.Count -gt 0) {
-            $hostIoCFounds.Add("IIS Web Folders ($($webFindings.Count) recent .aspx/.ashx/.asmx file(s))")
+            $hostIoCFounds.Add("IIS Web Folders ($($webFindings.Count) suspicious file(s))")
             Add-Check -Step 'Step 2' -Name 'Web Folders (>= 8 Dec)' -Status 'ALERT' `
-                -Summary "FOUND $($webFindings.Count) .aspx/.ashx/.asmx file(s) created/modified since 8 Dec!" `
+                -Summary "FOUND $($webFindings.Count) suspicious webshell/ransomware file(s)!" `
                 -Details (@("Scanned: $($iisDirs.WebRoots -join '; ')") + @($webFindings))
         } else {
             Add-Check -Step 'Step 2' -Name 'Web Folders (>= 8 Dec)' -Status 'PASS' `
@@ -803,8 +878,8 @@ function Invoke-NemesIISTriage {
                 -Details @("Scanned: $($iisDirs.WebRoots -join '; ')")
         }
 
-        # 2.3 Temp, ProgramData & Users\Public (top-level + 1 level deep for common drops)
-        Write-ProgressUpdate 40 'Step 2.3: Checking Temp, ProgramData & Users\Public for IoC files...'
+        # 2.3 Temp, ProgramData & Users\Public (IoC filenames + ransomware ext + FleetAgent SHA-256 check)
+        Write-ProgressUpdate 40 'Step 2.3: Checking Temp, ProgramData & Users\Public for IoC files & SHA-256 hashes...'
         $tempFindings = New-Object System.Collections.Generic.List[string]
         foreach ($td in $IoCConfig.TempDirectories) {
             if (-not (Test-Path $td)) { continue }
@@ -817,9 +892,19 @@ function Invoke-NemesIISTriage {
                 try {
                     Get-ChildItem -Path $d -File -ErrorAction SilentlyContinue | Where-Object {
                         ($IoCConfig.TempExactFilenames -contains $_.Name.ToLower()) -or
+                        ($IoCConfig.RansomwareExtensions -contains $_.Extension.ToLower()) -or
                         ($_.Name -match $IoCConfig.TempPrefixRegex)
                     } | ForEach-Object {
-                        $tempFindings.Add("$($_.FullName) | Modified=$($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) | Size=$($_.Length)B")
+                        $hashTag = ''
+                        try {
+                            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+                            if ($IoCConfig.KnownMaliciousSHA256 -contains $h) {
+                                $hashTag = " [CONFIRMED MALWARE SHA256=$h]"
+                            } else {
+                                $hashTag = " [SHA256=$h]"
+                            }
+                        } catch { $null = $_ }
+                        $tempFindings.Add("$($_.FullName) | Modified=$($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) | Size=$($_.Length)B$hashTag")
                     }
                 } catch { $null = $_ }
             }
@@ -828,10 +913,10 @@ function Invoke-NemesIISTriage {
         if ($tempFindings.Count -gt 0) {
             $hostIoCFounds.Add("Temp/ProgramData/Public ($($tempFindings.Count) suspicious file(s))")
             Add-Check -Step 'Step 2' -Name 'Temp / ProgramData / Public' -Status 'ALERT' `
-                -Summary "FOUND $($tempFindings.Count) matching IoC file(s)!" -Details @($tempFindings)
+                -Summary "FOUND $($tempFindings.Count) matching IoC/ransomware file(s)!" -Details @($tempFindings)
         } else {
             Add-Check -Step 'Step 2' -Name 'Temp / ProgramData / Public' -Status 'PASS' `
-                -Summary 'Clean (no svc.exe, winsvc.exe, p.ps1, s.b64, or o_* files found).'
+                -Summary 'Clean (no FleetAgent/AVKiller/o_* drops or .sorry/.rox files found).'
         }
 
         # 2.4 Scheduled Tasks
@@ -906,7 +991,7 @@ function Invoke-NemesIISTriage {
         }
 
         # 2.7 ASP.NET Static MachineKey Exposure Check
-        Write-ProgressUpdate 78 'Step 2.7: Checking web.config / machine.config for static ASP.NET machineKey...'
+        Write-ProgressUpdate 76 'Step 2.7: Checking web.config / machine.config for static ASP.NET machineKey...'
         $mkCheck = Find-StaticAspNetMachineKeys -WebRoots $iisDirs.WebRoots
         $staticKeyCount = $mkCheck.StaticKeyFiles.Count
         if ($staticKeyCount -gt 0) {
@@ -916,6 +1001,23 @@ function Invoke-NemesIISTriage {
         } else {
             Add-Check -Step 'Step 2' -Name 'ASP.NET MachineKey Risk' -Status 'PASS' `
                 -Summary "No static hardcoded machineKey found (scanned $($mkCheck.ConfigsScanned) config file(s))."
+        }
+
+        # 2.8 Persistence: Registry Run Keys & New Local Accounts/Admins (>= 8 Dec)
+        Write-ProgressUpdate 82 'Step 2.8: Checking Registry Run keys & Security 4720/4732 (new local admins >= 8 Dec)...'
+        $persCheck = Find-PersistenceArtifact -CutoffDate $IoCConfig.ProcessLogCutoffDate -RunKeyRegex $IoCConfig.SuspiciousRunRegex
+        if ($persCheck.RunKeyHits.Count -gt 0) {
+            $hostIoCFounds.Add("Registry Run Keys ($($persCheck.RunKeyHits.Count) suspicious entry)")
+            Add-Check -Step 'Step 2' -Name 'Persistence (Run & 4720/4732)' -Status 'ALERT' `
+                -Summary "FOUND $($persCheck.RunKeyHits.Count) suspicious Run key(s) & $($persCheck.AccountHits.Count) recent account event(s)!" `
+                -Details (@($persCheck.RunKeyHits) + @($persCheck.AccountHits))
+        } elseif ($persCheck.AccountHits.Count -gt 0) {
+            Add-Check -Step 'Step 2' -Name 'Persistence (Run & 4720/4732)' -Status 'WARN' `
+                -Summary "Run keys clean; FOUND $($persCheck.AccountHits.Count) local user/admin change(s) since 8 Dec (verify legitimacy)." `
+                -Details @($persCheck.AccountHits)
+        } else {
+            Add-Check -Step 'Step 2' -Name 'Persistence (Run & 4720/4732)' -Status 'PASS' `
+                -Summary 'Clean (no suspicious Run keys or unauthorized local admin additions since 8 Dec).'
         }
     }
 
@@ -1607,7 +1709,7 @@ $runScanAction = {
         'Test-IsAdministrator', 'ConvertTo-HtmlSafe', 'Protect-CsvCell', 'Read-XmlSafe',
         'Get-DotNetVersionInfo', 'Get-SystemWebDllVersion', 'Get-ServerVersionCategory', 'Get-RequiredKBs', 'Get-InstalledKBMap',
         'Test-PendingReboot', 'Get-IISDirectories', 'Search-LogsForPatterns', 'Find-HistoricalW3wpSpawns',
-        'Find-StaticAspNetMachineKeys', 'Get-DemoAuditResult', 'Invoke-NemesIISTriage', 'Export-TriageReports'
+        'Find-StaticAspNetMachineKeys', 'Find-PersistenceArtifact', 'Get-DemoAuditResult', 'Invoke-NemesIISTriage', 'Export-TriageReports'
     )
     foreach ($fn in $exportFuncs) {
         $cmd = Get-Command -Name $fn -CommandType Function -ErrorAction SilentlyContinue

@@ -82,19 +82,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NemesIIS-Triage.ps1 -N
 
 ---
 
-## 🔍 What It Checks (11-Point Coverage Matrix)
+## 🔍 What It Checks (12-Point Coverage Matrix)
 
 | Phase | Check | What It Inspects |
 | :--- | :--- | :--- |
 | **Step 1** | **Host & OS Inventory** | Hostname, IPv4, OS Caption/Build, `.NET Framework` Release, **`System.Web.dll` FileVersion** (32/64-bit v2 & v4), Last Boot Time |
 | **Step 1** | **IIS & ASP.NET (`W3SVC`)** | Status (`Running` / `Stopped` / `Not listed`), StartMode, and installed **Classic ASP.NET Windows Features (`Web-Asp-Net*`)** |
 | **Step 2** | **Defender History** | `Get-MpThreatDetection` + Defender Operational Event Log (`1006, 1007, 1116, 1117`) since `2026-12-02` |
-| **Step 2** | **IIS Web Folders** | Dynamically reads `applicationHost.config` + `C:\inetpub\wwwroot` for `.aspx`, `.ashx`, `.asmx` created/modified since `2026-12-08` |
-| **Step 2** | **Temp / ProgramData / Public** | `C:\Windows\Temp`, `C:\ProgramData`, and `C:\Users\Public` (top-level + 1 level deep) for `svc.exe`, `winsvc.exe`, `p.ps1`, `s.b64`, and `o_*` files |
+| **Step 2** | **IIS Web Folders** | Dynamically reads `applicationHost.config` + `C:\inetpub\wwwroot` for recent `.aspx/.ashx/.asmx` webshells (>= `2026-12-08`) and **Mallox ransomware extensions (`.sorry`, `.rox`)** |
+| **Step 2** | **Temp / ProgramData / Public** | `C:\Windows\Temp`, `C:\ProgramData`, `C:\Users\Public` for **FleetAgent V8 / AVKiller** drops (`svc.exe`, `winsvc.exe`, `v8agent.exe`, `p.ps1`, `s.b64`, `avkiller_2d.zip`, `winmm.dll`, `o_*`, `.sorry`, `.rox`) + **automatic SHA-256 malware hash matching** |
 | **Step 2** | **Scheduled Tasks** | Tasks matching `WinComponent`, `WinUpdate`, `WinWatchdog` |
-| **Step 2** | **IIS & HTTPERR Logs** | Streaming read-shared scan of all IIS & `HTTPERR` `*.log` files for `NEMESIIS`, `%E2%80%9C`, `%E2%80%9D`, `%E2%80%A8` plus double-URL-encoded `%25E2%2580%25*` variants |
-| **Step 2** | **`w3wp.exe` Children (Live + 4688/Sysmon)** | Active processes **plus** historical Security Event ID `4688` & Sysmon Event ID `1` spawns of `cmd.exe`, `powershell.exe`, `pwsh.exe`, `certutil.exe`, `bitsadmin.exe`, `rundll32.exe` |
+| **Step 2** | **IIS & HTTPERR Logs** | Streaming read-shared scan of all IIS & `HTTPERR` `*.log` files for `NEMESIIS`, `%E2%80%9C/9D/A8`, double-URL-encoded `%25E2%2580%25*`, **`/.../`**, **`WinSxS`**, and **`/(X(`** cookieless patterns |
+| **Step 2** | **`w3wp.exe` Children (Live + 4688/Sysmon)** | Active processes **plus** historical Security Event ID `4688` & Sysmon Event ID `1` spawns of `cmd.exe`, `powershell.exe`, `pwsh.exe`, `certutil.exe`, `bitsadmin.exe`, `rundll32.exe`, `whoami.exe`, `hostname.exe`, `ipconfig.exe`, `cscript.exe`, `wscript.exe` |
 | **Step 2** | **ASP.NET `machineKey`** | XXE-safe scan of `machine.config` & site `web.config` for static `validationKey`/`decryptionKey` (rotation advisory; never prints secrets) |
+| **Step 2** | **Persistence (Run Keys & 4720/4732)** | Registry `Run` keys (`HKLM`/`WOW6432Node`/`HKCU`) for FleetAgent/NemesIIS persistence + Security Event `4720` (user created) & `4732` (added to `Administrators` / `Remote Desktop Users`) since `2026-12-08` |
 | **Step 3** | **Dual-CVE Patch Check** | Verifies required Dec 8 `.NET` KB + Dec 10 Windows OOB KB for the exact OS + `.NET` version |
 | **Verify** | **Pending Reboot** | Checks CBS `RebootPending`, Windows Update `RebootRequired`, and `PendingFileRenameOperations` |
 
