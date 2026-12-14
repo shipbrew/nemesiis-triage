@@ -1,5 +1,6 @@
 # 🛡️ NemesIIS-Triage (`CVE-2026-142748`, `CVE-2026-105519` & `CVE-2026-145705` IIS2Bleed)
 
+[![Latest Release](https://img.shields.io/github/v/release/shipbrew/nemesiis-triage?label=Release&color=success)](https://github.com/shipbrew/nemesiis-triage/releases/latest)
 [![PowerShell Security Lint & Smoke Tests](https://github.com/shipbrew/nemesiis-triage/actions/workflows/lint.yml/badge.svg)](https://github.com/shipbrew/nemesiis-triage/actions/workflows/lint.yml)
 [![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-blue.svg)](https://learn.microsoft.com/powershell/)
 [![Mode: Read-Only](https://img.shields.io/badge/Mode-Forensics--Safe%20Read--Only-brightgreen.svg)](#read-only-transparency)
@@ -95,7 +96,8 @@ flowchart TD
 ## 🚀 Quick Start
 
 ### 1. Desktop GUI (Double-Click — Zero Forms)
-1. Download or copy `NemesIIS-Triage.ps1` and `Run-NemesIIS-Triage.bat` onto the server (or a shared folder).
+1. Download the latest clean package (`NemesIIS-Triage-v*.zip` + `SHA256SUMS.txt`) from [**Releases**](https://github.com/shipbrew/nemesiis-triage/releases/latest) and extract onto the server (or a shared folder).
+   *(Optional integrity check: `Get-FileHash .\NemesIIS-Triage-v*.zip -Algorithm SHA256` and compare against `SHA256SUMS.txt`.)*
 2. Double-click **`Run-NemesIIS-Triage.bat`** (auto-elevates to Administrator and starts triage immediately).
 3. Review findings, click **Copy Ticket Attestation**, or click **Open HTML Report**.
 

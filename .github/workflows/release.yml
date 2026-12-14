@@ -1,0 +1,88 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PowerShell 5.1 syntax
+        shell: powershell
+        run: |
+          foreach ($file in @("$PWD\NemesIIS-Triage.ps1", "$PWD\Download-OfficialPatches.ps1", "$PWD\Invoke-FleetTriage.ps1")) {
+              $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errors) | Out-Null
+              if ($errors.Count -gt 0) {
+                  $errors | Format-List
+                  exit 1
+              }
+          }
+          Write-Host "Syntax check passed for all release scripts."
+
+      - name: Package clean release archive & SHA256SUMS.txt
+        shell: powershell
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $stageDir = Join-Path $env:RUNNER_TEMP "NemesIIS-Triage-$env:RELEASE_TAG"
+          $distDir  = Join-Path $env:RUNNER_TEMP "dist"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $distDir  -Force | Out-Null
+
+          $releaseFiles = @(
+              "NemesIIS-Triage.ps1",
+              "Run-NemesIIS-Triage.bat",
+              "Invoke-FleetTriage.ps1",
+              "Download-OfficialPatches.ps1",
+              "iocs.json",
+              "README.md",
+              "SECURITY.md",
+              "LICENSE"
+          )
+
+          foreach ($f in $releaseFiles) {
+              if (-not (Test-Path $f)) { throw "Missing release file: $f" }
+              Copy-Item -Path $f -Destination (Join-Path $stageDir $f) -Force
+          }
+
+          $zipName = "NemesIIS-Triage-$env:RELEASE_TAG.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumLines.Add("$zipHash  $zipName")
+
+          foreach ($f in @("NemesIIS-Triage.ps1", "Run-NemesIIS-Triage.bat", "Invoke-FleetTriage.ps1", "Download-OfficialPatches.ps1", "iocs.json")) {
+              $h = (Get-FileHash -Path (Join-Path $stageDir $f) -Algorithm SHA256).Hash.ToLowerInvariant()
+              $sumLines.Add("$h  $f")
+          }
+
+          $sumPath = Join-Path $distDir "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($sumPath, $sumLines, (New-Object System.Text.UTF8Encoding($false)))
+
+          Write-Host "=== SHA256SUMS.txt ==="
+          Get-Content $sumPath | Write-Host
+
+      - name: Publish GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $distDir = Join-Path $env:RUNNER_TEMP "dist"
+          $zipPath = Join-Path $distDir "NemesIIS-Triage-$env:RELEASE_TAG.zip"
+          $sumPath = Join-Path $distDir "SHA256SUMS.txt"
+
+          gh release create $env:RELEASE_TAG $zipPath $sumPath `
+            --title "NemesIIS-Triage $env:RELEASE_TAG" `
+            --generate-notes
