@@ -43,7 +43,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.3.0'
+$ToolVersion = '1.3.1'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
@@ -384,14 +384,16 @@ function Get-IISDirectories {
 function Search-LogsForPatterns {
     param(
         [string[]]$Directories,
-        [string[]]$Patterns
+        [string[]]$Patterns,
+        [datetime]$MinModifiedDate = [datetime]'2026-12-02 00:00:00'
     )
     $matchedFiles = New-Object System.Collections.Generic.List[string]
     $totalFilesScanned = 0
 
     foreach ($dir in $Directories) {
         if (-not $dir -or -not (Test-Path $dir)) { continue }
-        $files = Get-ChildItem -Path $dir -Filter '*.log' -Recurse -File -ErrorAction SilentlyContinue
+        $files = Get-ChildItem -Path $dir -Filter '*.log' -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $MinModifiedDate }
         foreach ($f in $files) {
             $totalFilesScanned++
             try {
@@ -449,15 +451,28 @@ function Find-HistoricalW3wpSpawns {
         $sourcesChecked.Add("Security 4688 ($($ev4688.Count) events)")
         foreach ($e in $ev4688) {
             try {
-                # Fast pre-filter on raw properties without ToXml()
-                $props = $e.Properties
-                if (-not $props -or $props.Count -lt 14) { continue }
-                $parent = [string]$props[13].Value
-                if ($parent -and ($parent.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase))) {
-                    $child = [string]$props[5].Value
+                # Fast in-memory pre-filter: only parse XML if any property ends with \w3wp.exe
+                $hasW3wp = $false
+                foreach ($p in $e.Properties) {
+                    $v = [string]$p.Value
+                    if ($v -and $v.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $hasW3wp = $true
+                        break
+                    }
+                }
+                if (-not $hasW3wp) { continue }
+
+                $xml = [xml]$e.ToXml()
+                $data = @{}
+                foreach ($d in $xml.Event.EventData.Data) {
+                    if ($d.Name) { $data[$d.Name] = [string]$d.'#text' }
+                }
+                $parent = $data['ParentProcessName']
+                if ($parent -and $parent.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $child = $data['NewProcessName']
                     $childLeaf = if ($child) { [System.IO.Path]::GetFileName($child).ToLower() } else { '' }
                     if ($SuspiciousChildren -contains $childLeaf) {
-                        $cmd = if ($props.Count -gt 8 -and $props[8].Value) { [string]$props[8].Value } else { '(CommandLine auditing disabled)' }
+                        $cmd = if ($data['CommandLine']) { $data['CommandLine'] } else { '(CommandLine auditing disabled)' }
                         $hits.Add("[Security 4688] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Parent=w3wp.exe | Child=$childLeaf | Cmd=$cmd")
                     }
                 }
@@ -468,7 +483,7 @@ function Find-HistoricalW3wpSpawns {
         $sourcesChecked.Add('Security 4688 (unavailable/no events)')
     }
 
-    # 2. Sysmon Event ID 1 (Process Create)
+    # 2. Sysmon Event ID 1 (Process Create) — schema-agnostic via fast pre-filter + selective XML
     try {
         $evSysmon = @(Get-WinEvent -FilterHashtable @{
             LogName   = 'Microsoft-Windows-Sysmon/Operational'
@@ -478,14 +493,27 @@ function Find-HistoricalW3wpSpawns {
         $sourcesChecked.Add("Sysmon 1 ($($evSysmon.Count) events)")
         foreach ($e in $evSysmon) {
             try {
-                $props = $e.Properties
-                if (-not $props -or $props.Count -lt 21) { continue }
-                $parent = [string]$props[20].Value
-                if ($parent -and ($parent.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase))) {
-                    $child = [string]$props[4].Value
+                $hasW3wp = $false
+                foreach ($p in $e.Properties) {
+                    $v = [string]$p.Value
+                    if ($v -and $v.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $hasW3wp = $true
+                        break
+                    }
+                }
+                if (-not $hasW3wp) { continue }
+
+                $xml = [xml]$e.ToXml()
+                $data = @{}
+                foreach ($d in $xml.Event.EventData.Data) {
+                    if ($d.Name) { $data[$d.Name] = [string]$d.'#text' }
+                }
+                $parent = $data['ParentImage']
+                if ($parent -and $parent.EndsWith('\w3wp.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $child = $data['Image']
                     $childLeaf = if ($child) { [System.IO.Path]::GetFileName($child).ToLower() } else { '' }
                     if ($SuspiciousChildren -contains $childLeaf) {
-                        $cmd = if ($props.Count -gt 10 -and $props[10].Value) { [string]$props[10].Value } else { '' }
+                        $cmd = if ($data['CommandLine']) { $data['CommandLine'] } else { '' }
                         $hits.Add("[Sysmon 1] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Parent=w3wp.exe | Child=$childLeaf | Cmd=$cmd")
                     }
                 }
@@ -797,9 +825,10 @@ function Invoke-NemesIISTriage {
         )
 
     # --- STEP 2: Compromise & MachineKey Triage ---
-    $hostIoCFounds  = New-Object System.Collections.Generic.List[string]
-    $logMatchCount  = 0
-    $staticKeyCount = 0
+    $hostIoCFounds   = New-Object System.Collections.Generic.List[string]
+    $logMatchCount   = 0
+    $staticKeyCount  = 0
+    $accountHitCount = 0
 
     if (-not $iisInstalled) {
         Write-ProgressUpdate 55 'Step 2: IIS not installed - skipping compromise checks...'
@@ -944,10 +973,10 @@ function Invoke-NemesIISTriage {
                 -Summary 'Clean (no WinComponent, WinUpdate, or WinWatchdog tasks found).'
         }
 
-        # 2.5 IIS & HTTPERR Logs
-        Write-ProgressUpdate 60 'Step 2.5: Scanning IIS & HTTPERR logs for NemesIIS exploit strings...'
-        $iisLogScan  = Search-LogsForPatterns -Directories $iisDirs.LogDirs -Patterns $IoCConfig.LogExploitPatterns
-        $httperrScan = Search-LogsForPatterns -Directories @("$env:SystemRoot\System32\LogFiles\HTTPERR") -Patterns $IoCConfig.LogExploitPatterns
+        # 2.5 IIS & HTTPERR Logs (only logs modified since DefenderCutoffDate for speed & relevance)
+        Write-ProgressUpdate 60 'Step 2.5: Scanning IIS & HTTPERR logs (>= 2 Dec) for NemesIIS exploit strings...'
+        $iisLogScan  = Search-LogsForPatterns -Directories $iisDirs.LogDirs -Patterns $IoCConfig.LogExploitPatterns -MinModifiedDate $IoCConfig.DefenderCutoffDate
+        $httperrScan = Search-LogsForPatterns -Directories @("$env:SystemRoot\System32\LogFiles\HTTPERR") -Patterns $IoCConfig.LogExploitPatterns -MinModifiedDate $IoCConfig.DefenderCutoffDate
         $allMatchedLogs = @($iisLogScan.MatchedFiles) + @($httperrScan.MatchedFiles)
         $logMatchCount  = $allMatchedLogs.Count
 
@@ -1007,6 +1036,7 @@ function Invoke-NemesIISTriage {
         # 2.8 Persistence: Registry Run Keys & New Local Accounts/Admins (>= 8 Dec)
         Write-ProgressUpdate 82 'Step 2.8: Checking Registry Run keys & Security 4720/4732 (new local admins >= 8 Dec)...'
         $persCheck = Find-PersistenceArtifact -CutoffDate $IoCConfig.ProcessLogCutoffDate -RunKeyRegex $IoCConfig.SuspiciousRunRegex
+        $accountHitCount = $persCheck.AccountHits.Count
         if ($persCheck.RunKeyHits.Count -gt 0) {
             $hostIoCFounds.Add("Registry Run Keys ($($persCheck.RunKeyHits.Count) suspicious entry)")
             Add-Check -Step 'Step 2' -Name 'Persistence (Run & 4720/4732)' -Status 'ALERT' `
@@ -1090,9 +1120,9 @@ function Invoke-NemesIISTriage {
     } elseif ((-not $dotNetOk) -or (-not $winOk) -or $reboot.IsPending) {
         $overallStatus = 'ACTION_REQUIRED'
         $overallBanner = 'ACTION REQUIRED - Host IoCs clean, but patches are missing or a server restart is still required.'
-    } elseif ($logMatchCount -gt 0 -or $staticKeyCount -gt 0) {
+    } elseif ($logMatchCount -gt 0 -or $staticKeyCount -gt 0 -or $accountHitCount -gt 0) {
         $overallStatus = 'CLEAN_WITH_WARNINGS'
-        $overallBanner = 'PATCHED & HOST CLEAN (Review Warnings) - Check matched exploit attempt logs and/or rotate static ASP.NET machineKeys.'
+        $overallBanner = 'PATCHED & HOST CLEAN (Review Warnings) - Check matched logs, static ASP.NET machineKeys, or recent local account/admin changes.'
     }
 
     # --- Generic Ticket Attestation Template ---
@@ -1295,7 +1325,36 @@ function Export-TriageReports {
     if (-not $csvExists) {
         [System.IO.File]::WriteAllLines($csvPath, $csvLines, $utf8Bom)
     } else {
-        [System.IO.File]::AppendAllLines($csvPath, [string[]]@($csvLines[1]), $utf8Bom)
+        # Schema-drift protection: compare existing CSV header before appending
+        $existingHeader = ''
+        try {
+            $srH = New-Object System.IO.StreamReader($csvPath)
+            try { $existingHeader = $srH.ReadLine() } finally { $srH.Dispose() }
+        } catch { $null = $_ }
+
+        if ($existingHeader -eq $csvLines[0]) {
+            [System.IO.File]::AppendAllLines($csvPath, [string[]]@($csvLines[1]), $utf8Bom)
+        } else {
+            # Safely migrate older CSV schema to current columns
+            try {
+                $oldRows = @(Import-Csv -Path $csvPath -ErrorAction Stop)
+                $colNames = @($csvRow.PSObject.Properties.Name)
+                $migrated = New-Object System.Collections.Generic.List[PSCustomObject]
+                foreach ($or in $oldRows) {
+                    $ht = [ordered]@{}
+                    foreach ($cn in $colNames) {
+                        $ht[$cn] = if ($or.PSObject.Properties[$cn]) { $or.$cn } else { '' }
+                    }
+                    $migrated.Add([PSCustomObject]$ht)
+                }
+                $migrated.Add($csvRow)
+                $newLines = @($migrated | ConvertTo-Csv -NoTypeInformation)
+                [System.IO.File]::WriteAllLines($csvPath, $newLines, $utf8Bom)
+            } catch {
+                $null = $_
+                [System.IO.File]::AppendAllLines($csvPath, [string[]]@($csvLines[1]), $utf8Bom)
+            }
+        }
     }
 
     return [PSCustomObject]@{
@@ -1338,8 +1397,15 @@ function Install-MissingKBPackage {
         }
 
         if ($msuFile) {
-            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 10 + ($idx * 15))) "Tier 1 (Offline): Installing $kb from $($msuFile.Name)..." }
+            if ($ProgressCallback) { & $ProgressCallback ([Math]::Min(45, 10 + ($idx * 15))) "Tier 1 (Offline): Verifying Microsoft signature & installing $kb from $($msuFile.Name)..." }
             try {
+                # Supply-chain defense: verify valid Microsoft Authenticode signature before executing wusa.exe
+                $sig = Get-AuthenticodeSignature -FilePath $msuFile.FullName -ErrorAction Stop
+                $sigSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }
+                if ($sig.Status -ne 'Valid' -or ($sigSubject -notmatch 'Microsoft')) {
+                    $failed.Add("$kb (REJECTED: invalid or non-Microsoft signature on $($msuFile.Name): $($sig.Status))")
+                    continue
+                }
                 $p = Start-Process -FilePath 'wusa.exe' -ArgumentList @("`"$($msuFile.FullName)`"", '/quiet', '/norestart') -Wait -PassThru -ErrorAction Stop
                 # Exit codes: 0 = Success, 3010 = Success (Reboot Required), 2359302 = Already Installed
                 if ($p.ExitCode -in @(0, 3010, 2359302)) {
@@ -1447,7 +1513,7 @@ Add-Type -AssemblyName System.Drawing
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "NemesIIS-Triage v$ToolVersion — CVE-2026-142748 & CVE-2026-105519 (Read-Only)"
-$form.Size = New-Object System.Drawing.Size(1000, 720)
+$form.Size = New-Object System.Drawing.Size(1000, 760)
 $form.MinimumSize = New-Object System.Drawing.Size(880, 620)
 $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
@@ -1860,6 +1926,9 @@ $instTimer.Add_Tick({
                 return
             }
         } elseif ($summaryLines.Count -gt 0) {
+            if ($script:LatestResult -and $script:LatestResult.HostIoCCount -eq 0 -and $script:LatestResult.MissingKBs.Count -gt 0) {
+                $btnInstall.Enabled = $true
+            }
             [System.Windows.Forms.MessageBox]::Show(
                 ($summaryLines -join "`r`n"),
                 'Patch Lookup Summary',
