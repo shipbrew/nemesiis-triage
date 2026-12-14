@@ -1,0 +1,130 @@
+# 🛡️ NemesIIS-Triage (`CVE-2026-142748` & `CVE-2026-105519`)
+
+[![PowerShell Security Lint & Smoke Tests](https://github.com/shipbrew/nemesiis-triage/actions/workflows/lint.yml/badge.svg)](https://github.com/shipbrew/nemesiis-triage/actions/workflows/lint.yml)
+[![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-blue.svg)](https://learn.microsoft.com/powershell/)
+[![Mode: Read-Only](https://img.shields.io/badge/Mode-Forensics--Safe%20Read--Only-brightgreen.svg)](#read-only-transparency)
+[![CVEs](https://img.shields.io/badge/CVEs-CVE--2026--142748%20%7C%20CVE--2026--105519-red.svg)](#supported-os--december-2026-patch-matrix)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**A zero-dependency, forensics-safe PowerShell GUI & CLI triage toolkit for Windows Server fleets responding to NemesIIS (`CVE-2026-142748`) and the companion December 10, 2026 IIS out-of-band update (`CVE-2026-105519`).**
+
+---
+
+## 📸 Preview (`-Demo` Mode)
+
+### Desktop GUI (One-Click Read-Only Triage)
+![NemesIIS-Triage Desktop GUI](docs/gui-demo.png)
+
+<details>
+<summary><strong>📄 Click to view full exported HTML Triage Report screenshot</strong></summary>
+
+![NemesIIS-Triage HTML Report](docs/html-report-demo.png)
+
+</details>
+
+---
+
+## ✨ Why Use NemesIIS-Triage?
+
+- **100% Forensics-Safe & Hardened**: Strictly read-only — never restarts, patches, deletes files, or triggers Defender scans. Supports **`-NoFileOutput`** (zero-disk-write DFIR mode), XXE-hardened XML parsing (`DtdProcessing = Prohibit`), HTML XSS encoding, and CSV formula injection protection.
+- **Live + Historical `w3wp.exe` Process Hunting**: Inspects both currently active processes **and** historical process creation logs in **Windows Security Event ID `4688`** and **Sysmon Event ID `1`**.
+- **Zero Dependencies & Plaintext**: Single native Windows PowerShell 5.1+ `.ps1` script — no compiled `.exe`, works offline, with optional external [`iocs.json`](iocs.json) for rapid campaign IoC updates.
+- **Dual-CVE Patch Verification + Supersession Logic**: Checks both the **Dec 8 `.NET Framework` updates (`CVE-2026-142748`)** and **Dec 10 Windows OOB updates (`CVE-2026-105519`)** across `Get-HotFix`, CBS Registry, and Uninstall keys — and correctly handles **Windows Server 2016 `KB5134786` being superseded by `KB5143581`**.
+- **ASP.NET Static `machineKey` Exposure Check**: Per post-exploitation guidance from CrowdStrike and CISA, flags `web.config` and `machine.config` files containing static/hardcoded `validationKey` or `decryptionKey` values that require rotation if exposed pre-patch (**never logs or displays key values**).
+- **Instant Multi-Host Reporting**: Exports a clean per-server **HTML report**, structured **JSON** (for SIEM ingestion), copy-ready **Ticket Attestation** text, and automatically appends one row per host to a central **`NemesIIS_Summary.csv`**.
+
+---
+
+## 🚀 Quick Start
+
+### 1. Desktop GUI (Double-Click — Zero Forms)
+1. Download or copy `NemesIIS-Triage.ps1` and `Run-NemesIIS-Triage.bat` onto the server (or a shared folder).
+2. Double-click **`Run-NemesIIS-Triage.bat`** (auto-elevates to Administrator and starts triage immediately).
+3. Review findings, click **Copy Ticket Attestation**, or click **Open HTML Report**.
+
+### 2. Headless CLI / RMM / Fleet Aggregation
+Run silently and collect all server results into a single shared `NemesIIS_Summary.csv`:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NemesIIS-Triage.ps1 -Headless -OutputDir "\\fileserver\share\NemesIIS-Reports"
+```
+
+### 3. Safe Preview / Training Mode (`-Demo`)
+Preview the red/amber/green alert UI, HTML report, and CSV output safely on any workstation using simulated findings (no live IoC alerting):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NemesIIS-Triage.ps1 -Demo
+```
+
+> **Tip for Screenshots:** Run `-Demo` to capture clean GUI and HTML report screenshots without exposing real hostnames or IPs.
+
+### 4. Strict Zero-Disk-Write DFIR Mode (`-NoFileOutput`)
+Inspect a suspected compromised host without writing any HTML, JSON, or CSV files to disk:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\NemesIIS-Triage.ps1 -NoFileOutput
+```
+
+---
+
+## 🔍 What It Checks (11-Point Coverage Matrix)
+
+| Phase | Check | What It Inspects |
+| :--- | :--- | :--- |
+| **Step 1** | **Host & OS Inventory** | Hostname, IPv4, OS Caption/Build, `.NET Framework` Release, Last Boot Time |
+| **Step 1** | **IIS Service (`W3SVC`)** | Status (`Running` / `Stopped` / `Not listed`) & StartMode (treats `Stopped` as at-risk) |
+| **Step 2** | **Defender History** | `Get-MpThreatDetection` + Defender Operational Event Log (`1006, 1007, 1116, 1117`) since `2026-12-02` |
+| **Step 2** | **IIS Web Folders** | Dynamically reads `applicationHost.config` + `C:\inetpub\wwwroot` for `.aspx`, `.ashx`, `.asmx` created/modified since `2026-12-08` |
+| **Step 2** | **Temp / ProgramData / Public** | `C:\Windows\Temp`, `C:\ProgramData`, and `C:\Users\Public` (top-level + 1 level deep) for `svc.exe`, `winsvc.exe`, `p.ps1`, `s.b64`, and `o_*` files |
+| **Step 2** | **Scheduled Tasks** | Tasks matching `WinComponent`, `WinUpdate`, `WinWatchdog` |
+| **Step 2** | **IIS & HTTPERR Logs** | Streaming read-shared scan of all IIS & `HTTPERR` `*.log` files for `NEMESIIS`, `%E2%80%9C`, `%E2%80%9D`, `%E2%80%A8` (distinguishes exploit *attempts* from confirmed host compromise) |
+| **Step 2** | **`w3wp.exe` Children (Live + 4688/Sysmon)** | Active processes **plus** historical Security Event ID `4688` & Sysmon Event ID `1` spawns of `cmd.exe`, `powershell.exe`, `pwsh.exe`, `certutil.exe`, `bitsadmin.exe`, `rundll32.exe` |
+| **Step 2** | **ASP.NET `machineKey`** | XXE-safe scan of `machine.config` & site `web.config` for static `validationKey`/`decryptionKey` (rotation advisory; never prints secrets) |
+| **Step 3** | **Dual-CVE Patch Check** | Verifies required Dec 8 `.NET` KB + Dec 10 Windows OOB KB for the exact OS + `.NET` version |
+| **Verify** | **Pending Reboot** | Checks CBS `RebootPending`, Windows Update `RebootRequired`, and `PendingFileRenameOperations` |
+
+---
+
+## 📋 Supported OS & December 2026 Patch Matrix
+
+| Windows Server Version | `.NET Framework` Update (`CVE-2026-142748`) | Windows OOB Update (`CVE-2026-105519`) |
+| :--- | :--- | :--- |
+| **Windows Server 2025** | `KB5137282` (.NET 3.5 / 4.8.1) | `KB5143580` |
+| **Windows Server 2022** | `KB5137284` (.NET 4.8.1) or `KB5137287` (.NET 4.8) | `KB5143584` |
+| **Windows Server 2019** | `KB5137289` (.NET 4.8) or `KB5137290` (.NET 4.7.2) | `KB5143582` |
+| **Windows Server 2016** | `KB5137295` (.NET 4.8) or `KB5134786`\* (.NET 4.6.2–4.7.2) | `KB5143581` |
+| **Server 2012 & below** | **No Official Fix (EOL)** — flagged as `AT_RISK_UNSUPPORTED` | **No Official Fix (EOL)** |
+
+*\*Note: On Windows Server 2016 running .NET 4.6.2–4.7.2, `KB5134786` (Dec 8 CU) is superseded by `KB5143581` (Dec 10 OOB CU). `NemesIIS-Triage` accounts for this automatically so patched servers are not falsely flagged as missing a KB.*
+
+---
+
+## 🔒 Read-Only Transparency
+
+To make code review effortless for security teams, here is every location the script reads:
+
+- **Registry (Read-Only)**:
+  - `HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full`
+  - `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages` & `RebootPending`
+  - `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*` (and `WOW6432Node`)
+  - `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired`
+  - `HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager`
+- **Filesystem (Read-Only)**:
+  - `%SystemRoot%\System32\inetsrv\config\applicationHost.config`
+  - IIS site physical paths & log directories (including `C:\inetpub\wwwroot`, `C:\inetpub\logs\LogFiles`, `%SystemRoot%\System32\LogFiles\HTTPERR`)
+  - `%SystemRoot%\Microsoft.NET\Framework*\v*\Config\{machine,web}.config`
+  - `C:\Windows\Temp` & `C:\ProgramData`
+- **WMI / CIM / Event Logs (Read-Only)**: `Win32_OperatingSystem`, `Win32_NetworkAdapterConfiguration`, `Win32_Service`, `Win32_Process`, `Get-HotFix`, `Get-ScheduledTask`, `Get-MpThreatDetection`, `Microsoft-Windows-Windows Defender/Operational`.
+- **Disk Writes**: **Only** writes report outputs (`*.html`, `*.json`, `NemesIIS_Summary.csv`) into `-OutputDir` (default: `.\Reports`).
+
+---
+
+## 🤝 Contributing New IoCs
+
+Active exploitation campaigns evolve quickly. All IoC definitions live in the `$IoCConfig` hashtable at the top of `NemesIIS-Triage.ps1`. PRs adding verified campaign IoCs (with references to CISA / Huntress / CrowdStrike / Unit 42 / vendor advisories) are welcome!
+
+---
+
+## ⚠️ Disclaimer
+
+This tool is provided "as is" under the [MIT License](LICENSE) for defensive triage and patch verification. A clean result does not guarantee absence of compromise — always pair rapid triage with EDR telemetry, network logs, and your organization's Incident Response procedures.

@@ -1,0 +1,12 @@
+# Generated triage reports (never commit host data!)
+Reports/
+*.html
+*.csv
+*.json
+!iocs.json
+*.log
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/

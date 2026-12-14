@@ -1,0 +1,42 @@
+{
+  "_comment": "Optional external IoC definitions for NemesIIS-Triage. If present alongside NemesIIS-Triage.ps1, these override built-in defaults.",
+  "DefenderCutoffDate": "2026-12-02T00:00:00",
+  "WebshellCutoffDate": "2026-12-08T00:00:00",
+  "ProcessLogCutoffDate": "2026-12-08T00:00:00",
+  "WebshellExtensions": [
+    ".aspx",
+    ".ashx",
+    ".asmx"
+  ],
+  "TempDirectories": [
+    "C:\\Windows\\Temp",
+    "C:\\ProgramData",
+    "C:\\Users\\Public"
+  ],
+  "TempExactFilenames": [
+    "svc.exe",
+    "winsvc.exe",
+    "p.ps1",
+    "s.b64"
+  ],
+  "TempPrefixRegex": "^o_",
+  "SuspiciousTasks": [
+    "WinComponent",
+    "WinUpdate",
+    "WinWatchdog"
+  ],
+  "LogExploitPatterns": [
+    "NEMESIIS",
+    "%E2%80%9C",
+    "%E2%80%9D",
+    "%E2%80%A8"
+  ],
+  "SuspiciousW3wpChilds": [
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "rundll32.exe"
+  ]
+}

@@ -1,0 +1,54 @@
+name: PowerShell Security Lint & Smoke Tests
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PowerShell 5.1 syntax
+        shell: powershell
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\NemesIIS-Triage.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+              $errors | Format-List
+              exit 1
+          }
+          Write-Host "PowerShell 5.1 syntax check passed."
+
+      - name: Run PSScriptAnalyzer
+        shell: powershell
+        run: |
+          Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+          $results = Invoke-ScriptAnalyzer -Path "$PWD\NemesIIS-Triage.ps1" -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost,PSUseSingularNouns
+          if ($results) {
+              $results | Format-Table -AutoSize
+              exit 1
+          }
+          Write-Host "PSScriptAnalyzer passed with 0 errors/warnings."
+
+      - name: Smoke Test - Headless Demo Mode (File Output)
+        shell: powershell
+        run: |
+          .\NemesIIS-Triage.ps1 -Headless -Demo -OutputDir "$env:TEMP\NemesIIS-CI-Test"
+          if (-not (Test-Path "$env:TEMP\NemesIIS-CI-Test\NemesIIS_Summary.csv")) {
+              throw "Expected NemesIIS_Summary.csv was not generated."
+          }
+
+      - name: Smoke Test - Zero-Disk-Write Mode (-NoFileOutput)
+        shell: powershell
+        run: |
+          $noWriteDir = "$env:TEMP\NemesIIS-CI-NoWrite"
+          .\NemesIIS-Triage.ps1 -Headless -Demo -NoFileOutput -OutputDir $noWriteDir
+          if (Test-Path $noWriteDir) {
+              throw "Output directory should not be created when -NoFileOutput is specified."
+          }
+          Write-Host "Zero-disk-write smoke test passed."

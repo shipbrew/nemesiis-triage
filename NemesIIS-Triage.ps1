@@ -1,0 +1,1404 @@
+﻿<#
+.SYNOPSIS
+    NemesIIS-Triage — Forensics-Safe, Zero-Dependency Triage & Patch Verification Tool
+    for CVE-2026-142748 (NemesIIS) & CVE-2026-105519 (December 2026 IIS OOB).
+
+.DESCRIPTION
+    Read-only PowerShell 5.1+ GUI & CLI triage toolkit designed for Blue Teams, DFIR,
+    and Windows Sysadmins responding to NemesIIS (CVE-2026-142748) and the companion
+    December 10, 2026 out-of-band IIS update (CVE-2026-105519).
+
+    STRICTLY READ-ONLY & HARDENED:
+      - Never restarts, shuts down, disconnects, scans with Defender, patches, or deletes files.
+      - Never prints or exports plaintext ASP.NET machineKey secrets.
+      - XXE-safe XML parsing (DtdProcessing = Prohibit, XmlResolver = null).
+      - HTML output XSS-encoded; CSV cells sanitized against Excel formula injection.
+      - Optional -NoFileOutput switch for strict zero-disk-write DFIR triage.
+
+.PARAMETER Headless
+    Run in non-interactive CLI mode (ideal for automation / RMM / PsExec).
+
+.PARAMETER Demo
+    Run in safe simulation mode with realistic mock findings (does not inspect live host IoCs).
+
+.PARAMETER NoFileOutput
+    Strict DFIR zero-disk-write mode: displays results in GUI/CLI without writing HTML, JSON, or CSV.
+
+.PARAMETER OutputDir
+    Directory to save HTML reports, JSON output, and NemesIIS_Summary.csv. Defaults to .\Reports.
+
+.PARAMETER IoCFile
+    Optional path to an external iocs.json file to override/extend built-in IoC definitions.
+#>
+
+[CmdletBinding()]
+param(
+    [switch]$Headless,
+    [switch]$Demo,
+    [switch]$NoFileOutput,
+    [string]$OutputDir,
+    [string]$IoCFile
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Continue'
+
+$ToolVersion = '1.1.0'
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
+if (-not $OutputDir) { $OutputDir = Join-Path $ScriptDir 'Reports' }
+
+#region IoC & Patch Configuration (Built-in defaults + optional external iocs.json)
+
+$IoCConfig = [ordered]@{
+    DefenderCutoffDate   = [datetime]'2026-12-02 00:00:00'
+    WebshellCutoffDate   = [datetime]'2026-12-08 00:00:00'
+    ProcessLogCutoffDate = [datetime]'2026-12-08 00:00:00'
+    WebshellExtensions   = @('.aspx', '.ashx', '.asmx')
+    TempDirectories      = @('C:\Windows\Temp', 'C:\ProgramData', 'C:\Users\Public')
+    TempExactFilenames   = @('svc.exe', 'winsvc.exe', 'p.ps1', 's.b64')
+    TempPrefixRegex      = '^o_'
+    SuspiciousTasks      = @('WinComponent', 'WinUpdate', 'WinWatchdog')
+    LogExploitPatterns   = @('NEMESIIS', '%E2%80%9C', '%E2%80%9D', '%E2%80%A8')
+    SuspiciousW3wpChilds = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'certutil.exe', 'bitsadmin.exe', 'rundll32.exe')
+}
+
+$defaultIocJson = Join-Path $ScriptDir 'iocs.json'
+$activeIocPath = if ($IoCFile) { $IoCFile } elseif (Test-Path $defaultIocJson) { $defaultIocJson } else { $null }
+if ($activeIocPath -and (Test-Path $activeIocPath)) {
+    try {
+        $ext = Get-Content -Path $activeIocPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($ext.DefenderCutoffDate)   { $IoCConfig.DefenderCutoffDate   = [datetime]$ext.DefenderCutoffDate }
+        if ($ext.WebshellCutoffDate)   { $IoCConfig.WebshellCutoffDate   = [datetime]$ext.WebshellCutoffDate }
+        if ($ext.ProcessLogCutoffDate) { $IoCConfig.ProcessLogCutoffDate = [datetime]$ext.ProcessLogCutoffDate }
+        if ($ext.WebshellExtensions)   { $IoCConfig.WebshellExtensions   = @($ext.WebshellExtensions) }
+        if ($ext.TempDirectories)      { $IoCConfig.TempDirectories      = @($ext.TempDirectories) }
+        if ($ext.TempExactFilenames)   { $IoCConfig.TempExactFilenames   = @($ext.TempExactFilenames) }
+        if ($ext.TempPrefixRegex)      { $IoCConfig.TempPrefixRegex      = [string]$ext.TempPrefixRegex }
+        if ($ext.SuspiciousTasks)      { $IoCConfig.SuspiciousTasks      = @($ext.SuspiciousTasks) }
+        if ($ext.LogExploitPatterns)   { $IoCConfig.LogExploitPatterns   = @($ext.LogExploitPatterns) }
+        if ($ext.SuspiciousW3wpChilds) { $IoCConfig.SuspiciousW3wpChilds = @($ext.SuspiciousW3wpChilds) }
+    } catch {
+        $null = $_
+    }
+}
+
+#endregion
+
+#region Security & Helper Functions
+
+function Test-IsAdministrator {
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($id)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        $null = $_
+        return $false
+    }
+}
+
+function ConvertTo-HtmlSafe {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    return [System.Net.WebUtility]::HtmlEncode($Text)
+}
+
+function Protect-CsvCell {
+    <#
+    .SYNOPSIS
+        Prevents Excel CSV Formula Injection (CWE-1236) by prefixing dangerous leading characters.
+    #>
+    param([AllowNull()][object]$Value)
+    if ($null -eq $Value) { return '' }
+    $str = [string]$Value
+    if ($str.Length -gt 0 -and $str[0] -in @('=', '+', '-', '@', "`t", "`r")) {
+        return "'" + $str
+    }
+    return $str
+}
+
+function Read-XmlSafe {
+    <#
+    .SYNOPSIS
+        XXE-hardened XML loader: prohibits DTD processing and disables external XmlResolver.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver   = $null
+    $settings.IgnoreComments = $true
+
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $reader = [System.Xml.XmlReader]::Create($fs, $settings)
+    try {
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        $doc.Load($reader)
+        return $doc
+    } finally {
+        $reader.Dispose()
+        $fs.Dispose()
+    }
+}
+
+function Get-DotNetVersionInfo {
+    $result = [ordered]@{
+        Release     = $null
+        VersionText = 'Not detected'
+        MajorTag    = 'Unknown'
+    }
+    try {
+        $ndp = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop
+        if ($null -ne $ndp.Release) {
+            $rel = [int]$ndp.Release
+            $result.Release = $rel
+            if ($rel -ge 533320)     { $result.VersionText = "4.8.1 (Release $rel)"; $result.MajorTag = '4.8.1' }
+            elseif ($rel -ge 528040) { $result.VersionText = "4.8 (Release $rel)";   $result.MajorTag = '4.8' }
+            elseif ($rel -ge 461808) { $result.VersionText = "4.7.2 (Release $rel)"; $result.MajorTag = '4.7.2' }
+            elseif ($rel -ge 461308) { $result.VersionText = "4.7.1 (Release $rel)"; $result.MajorTag = '4.7.1' }
+            elseif ($rel -ge 460798) { $result.VersionText = "4.7 (Release $rel)";   $result.MajorTag = '4.7' }
+            elseif ($rel -ge 394802) { $result.VersionText = "4.6.2 (Release $rel)"; $result.MajorTag = '4.6.2' }
+            else                     { $result.VersionText = "4.6.1 or earlier (Release $rel)"; $result.MajorTag = 'Legacy' }
+        }
+    } catch {
+        $null = $_
+        $result.VersionText = 'Not installed / unreadable'
+    }
+    return [PSCustomObject]$result
+}
+
+function Get-ServerVersionCategory {
+    param([string]$Caption, [string]$BuildNumber)
+    if ($Caption -match '2025') { return 'Server 2025' }
+    if ($Caption -match '2022') { return 'Server 2022' }
+    if ($Caption -match '2019') { return 'Server 2019' }
+    if ($Caption -match '2016') { return 'Server 2016' }
+    if ($Caption -match '2012|2008|2003') { return 'Server 2012 or below' }
+    if ($Caption -match 'Server') {
+        switch -Regex ($BuildNumber) {
+            '^26100' { return 'Server 2025' }
+            '^20348' { return 'Server 2022' }
+            '^17763' { return 'Server 2019' }
+            '^14393' { return 'Server 2016' }
+            '^9600|^9200|^7601|^7600|^600' { return 'Server 2012 or below' }
+        }
+    }
+    return "Other ($Caption)"
+}
+
+function Get-RequiredKBs {
+    param([string]$ServerCategory, [string]$DotNetTag)
+    switch ($ServerCategory) {
+        'Server 2025' {
+            return [PSCustomObject]@{
+                Supported      = $true
+                DotNetKBs      = @('KB5137282')
+                WindowsKBs     = @('KB5143580')
+                Note           = 'Required: KB5137282 (.NET / CVE-2026-142748) + KB5143580 (Windows OOB / CVE-2026-105519)'
+                AllowSupersede = $false
+            }
+        }
+        'Server 2022' {
+            $dn = if ($DotNetTag -eq '4.8.1') { @('KB5137284') } elseif ($DotNetTag -eq '4.8') { @('KB5137287') } else { @('KB5137284','KB5137287') }
+            return [PSCustomObject]@{
+                Supported      = $true
+                DotNetKBs      = $dn
+                WindowsKBs     = @('KB5143584')
+                Note           = "Required: $($dn -join ' or ') (.NET $DotNetTag) + KB5143584 (Windows OOB)"
+                AllowSupersede = $false
+            }
+        }
+        'Server 2019' {
+            $dn = if ($DotNetTag -eq '4.8') { @('KB5137289') } elseif ($DotNetTag -eq '4.7.2') { @('KB5137290') } else { @('KB5137289','KB5137290') }
+            return [PSCustomObject]@{
+                Supported      = $true
+                DotNetKBs      = $dn
+                WindowsKBs     = @('KB5143582')
+                Note           = "Required: $($dn -join ' or ') (.NET $DotNetTag) + KB5143582 (Windows OOB)"
+                AllowSupersede = $false
+            }
+        }
+        'Server 2016' {
+            if ($DotNetTag -eq '4.8' -or $DotNetTag -eq '4.8.1') {
+                return [PSCustomObject]@{
+                    Supported      = $true
+                    DotNetKBs      = @('KB5137295')
+                    WindowsKBs     = @('KB5143581')
+                    Note           = 'Required: KB5137295 (.NET 4.8) + KB5143581 (Windows OOB)'
+                    AllowSupersede = $false
+                }
+            } else {
+                return [PSCustomObject]@{
+                    Supported      = $true
+                    DotNetKBs      = @('KB5134786')
+                    WindowsKBs     = @('KB5143581')
+                    Note           = 'Required: KB5134786 (.NET 4.6.2-4.7.2 CU) + KB5143581 (Windows OOB; supersedes KB5134786)'
+                    AllowSupersede = $true
+                }
+            }
+        }
+        'Server 2012 or below' {
+            return [PSCustomObject]@{
+                Supported      = $false
+                DotNetKBs      = @()
+                WindowsKBs     = @()
+                Note           = 'NO OFFICIAL PATCH (EOL OS) - Disable W3SVC if unused, or isolate/WAF-protect and escalate.'
+                AllowSupersede = $false
+            }
+        }
+        default {
+            return [PSCustomObject]@{
+                Supported      = $false
+                DotNetKBs      = @()
+                WindowsKBs     = @()
+                Note           = "Non-Server OS ($ServerCategory) - verify December 2026 KBs manually."
+                AllowSupersede = $false
+            }
+        }
+    }
+}
+
+function Get-InstalledKBMap {
+    $kbMap = @{}
+    try {
+        Get-HotFix -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.HotFixID -match 'KB\d+') {
+                $kbMap[$Matches[0].ToUpper()] = $_.InstalledOn
+            }
+        }
+    } catch { $null = $_ }
+
+    try {
+        $cbsPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'
+        if (Test-Path $cbsPath) {
+            Get-ChildItem -Path $cbsPath -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($_.PSChildName -match '(KB\d{6,8})') {
+                    $id = $Matches[1].ToUpper()
+                    try {
+                        $props = Get-ItemProperty -Path $_.PSPath -Name CurrentState -ErrorAction SilentlyContinue
+                        if ($props -and ($props.CurrentState -eq 112 -or $props.CurrentState -eq 0x70)) {
+                            if (-not $kbMap.ContainsKey($id)) { $kbMap[$id] = $null }
+                        }
+                    } catch { $null = $_ }
+                }
+            }
+        }
+    } catch { $null = $_ }
+
+    $uninstPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+    foreach ($up in $uninstPaths) {
+        try {
+            Get-ItemProperty -Path $up -ErrorAction SilentlyContinue | ForEach-Object {
+                $dn = [string]$_.DisplayName
+                if ($dn -match '(KB\d{6,8})') {
+                    $id = $Matches[1].ToUpper()
+                    if (-not $kbMap.ContainsKey($id)) { $kbMap[$id] = $_.InstallDate }
+                }
+            }
+        } catch { $null = $_ }
+    }
+    return $kbMap
+}
+
+function Test-PendingReboot {
+    $reasons = New-Object System.Collections.Generic.List[string]
+    try {
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+            $reasons.Add('CBS RebootPending')
+        }
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+            $reasons.Add('Windows Update RebootRequired')
+        }
+        $sm = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
+        if ($sm -and $sm.PendingFileRenameOperations) {
+            $reasons.Add('PendingFileRenameOperations')
+        }
+    } catch { $null = $_ }
+    return [PSCustomObject]@{
+        IsPending = ($reasons.Count -gt 0)
+        Reasons   = @($reasons)
+    }
+}
+
+function Get-IISDirectories {
+    $webRoots = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $logDirs  = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    if (Test-Path 'C:\inetpub\wwwroot')       { [void]$webRoots.Add('C:\inetpub\wwwroot') }
+    if (Test-Path 'C:\inetpub\logs\LogFiles') { [void]$logDirs.Add('C:\inetpub\logs\LogFiles') }
+
+    $appHost = "$env:SystemRoot\System32\inetsrv\config\applicationHost.config"
+    if (Test-Path $appHost) {
+        try {
+            $cfg = Read-XmlSafe -Path $appHost
+            foreach ($v in $cfg.SelectNodes('//site/application/virtualDirectory[@physicalPath]')) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($v.physicalPath)
+                if ($expanded -and (Test-Path $expanded)) { [void]$webRoots.Add($expanded) }
+            }
+            foreach ($l in $cfg.SelectNodes('//logFile[@directory]')) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($l.directory)
+                if ($expanded -and (Test-Path $expanded)) { [void]$logDirs.Add($expanded) }
+            }
+        } catch { $null = $_ }
+    }
+
+    return [PSCustomObject]@{
+        WebRoots = @($webRoots)
+        LogDirs  = @($logDirs)
+    }
+}
+
+function Search-LogsForPatterns {
+    param(
+        [string[]]$Directories,
+        [string[]]$Patterns
+    )
+    $matchedFiles = New-Object System.Collections.Generic.List[string]
+    $totalFilesScanned = 0
+
+    foreach ($dir in $Directories) {
+        if (-not $dir -or -not (Test-Path $dir)) { continue }
+        $files = Get-ChildItem -Path $dir -Filter '*.log' -Recurse -File -ErrorAction SilentlyContinue
+        foreach ($f in $files) {
+            $totalFilesScanned++
+            try {
+                $fs = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fs)
+                try {
+                    $found = $false
+                    while ($null -ne ($line = $sr.ReadLine())) {
+                        foreach ($p in $Patterns) {
+                            if ($line.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                                $found = $true
+                                break
+                            }
+                        }
+                        if ($found) { break }
+                    }
+                    if ($found) { $matchedFiles.Add($f.FullName) }
+                } finally {
+                    $sr.Dispose()
+                    $fs.Dispose()
+                }
+            } catch { $null = $_ }
+        }
+    }
+
+    return [PSCustomObject]@{
+        FilesScanned = $totalFilesScanned
+        MatchedFiles = @($matchedFiles)
+    }
+}
+
+function Find-HistoricalW3wpSpawns {
+    <#
+    .SYNOPSIS
+        Hunts historical w3wp.exe suspicious child process creation in:
+          - Windows Security Event Log (Event ID 4688)
+          - Microsoft-Windows-Sysmon/Operational (Event ID 1)
+    #>
+    param(
+        [datetime]$CutoffDate,
+        [string[]]$SuspiciousChildren
+    )
+
+    $hits = New-Object System.Collections.Generic.List[string]
+    $sourcesChecked = New-Object System.Collections.Generic.List[string]
+
+    # 1. Windows Security Event ID 4688 (Process Creation)
+    try {
+        $ev4688 = @(Get-WinEvent -FilterHashtable @{
+            LogName   = 'Security'
+            Id        = 4688
+            StartTime = $CutoffDate
+        } -MaxEvents 4000 -ErrorAction Stop)
+        $sourcesChecked.Add("Security 4688 ($($ev4688.Count) events)")
+        foreach ($e in $ev4688) {
+            try {
+                $xml = [xml]$e.ToXml()
+                $data = @{}
+                foreach ($d in $xml.Event.EventData.Data) {
+                    if ($d.Name) { $data[$d.Name] = [string]$d.'#text' }
+                }
+                $parent = $data['ParentProcessName']
+                $child  = $data['NewProcessName']
+                if ($parent -and ($parent -match '\\w3wp\.exe$')) {
+                    $childLeaf = if ($child) { [System.IO.Path]::GetFileName($child).ToLower() } else { '' }
+                    if ($SuspiciousChildren -contains $childLeaf) {
+                        $cmd = if ($data['CommandLine']) { $data['CommandLine'] } else { '(CommandLine auditing disabled)' }
+                        $hits.Add("[Security 4688] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Parent=w3wp.exe | Child=$childLeaf | Cmd=$cmd")
+                    }
+                }
+            } catch { $null = $_ }
+        }
+    } catch {
+        $null = $_
+        $sourcesChecked.Add('Security 4688 (unavailable/no events)')
+    }
+
+    # 2. Sysmon Event ID 1 (Process Create)
+    try {
+        $evSysmon = @(Get-WinEvent -FilterHashtable @{
+            LogName   = 'Microsoft-Windows-Sysmon/Operational'
+            Id        = 1
+            StartTime = $CutoffDate
+        } -MaxEvents 4000 -ErrorAction Stop)
+        $sourcesChecked.Add("Sysmon 1 ($($evSysmon.Count) events)")
+        foreach ($e in $evSysmon) {
+            try {
+                $xml = [xml]$e.ToXml()
+                $data = @{}
+                foreach ($d in $xml.Event.EventData.Data) {
+                    if ($d.Name) { $data[$d.Name] = [string]$d.'#text' }
+                }
+                $parent = $data['ParentImage']
+                $child  = $data['Image']
+                if ($parent -and ($parent -match '\\w3wp\.exe$')) {
+                    $childLeaf = if ($child) { [System.IO.Path]::GetFileName($child).ToLower() } else { '' }
+                    if ($SuspiciousChildren -contains $childLeaf) {
+                        $cmd = if ($data['CommandLine']) { $data['CommandLine'] } else { '' }
+                        $hits.Add("[Sysmon 1] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Parent=w3wp.exe | Child=$childLeaf | Cmd=$cmd")
+                    }
+                }
+            } catch { $null = $_ }
+        }
+    } catch {
+        $null = $_
+        $sourcesChecked.Add('Sysmon 1 (not installed/no events)')
+    }
+
+    return [PSCustomObject]@{
+        SourcesChecked = @($sourcesChecked)
+        Hits           = @($hits)
+    }
+}
+
+function Find-StaticAspNetMachineKeys {
+    param([string[]]$WebRoots)
+
+    $configFiles = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    $netRoots = @(
+        "$env:SystemRoot\Microsoft.NET\Framework\v4.0.30319\Config",
+        "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\Config",
+        "$env:SystemRoot\Microsoft.NET\Framework\v2.0.50727\CONFIG",
+        "$env:SystemRoot\Microsoft.NET\Framework64\v2.0.50727\CONFIG"
+    )
+    foreach ($nr in $netRoots) {
+        foreach ($fn in @('machine.config', 'web.config')) {
+            $p = Join-Path $nr $fn
+            if (Test-Path $p) { [void]$configFiles.Add($p) }
+        }
+    }
+
+    foreach ($wr in $WebRoots) {
+        if (-not $wr -or -not (Test-Path $wr)) { continue }
+        try {
+            Get-ChildItem -Path $wr -Filter 'web.config' -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                [void]$configFiles.Add($_.FullName)
+            }
+        } catch { $null = $_ }
+    }
+
+    $staticHits = New-Object System.Collections.Generic.List[string]
+    foreach ($cf in $configFiles) {
+        try {
+            $xml = Read-XmlSafe -Path $cf
+            foreach ($n in $xml.SelectNodes('//system.web/machineKey')) {
+                $valKey = [string]$n.GetAttribute('validationKey')
+                $decKey = [string]$n.GetAttribute('decryptionKey')
+                $isStaticVal = ($valKey -and ($valKey -notmatch 'AutoGenerate'))
+                $isStaticDec = ($decKey -and ($decKey -notmatch 'AutoGenerate'))
+                if ($isStaticVal -or $isStaticDec) {
+                    $flags = @()
+                    if ($isStaticVal) { $flags += 'static validationKey' }
+                    if ($isStaticDec) { $flags += 'static decryptionKey' }
+                    $staticHits.Add("$cf ($($flags -join ', ') — rotate if server was exposed prior to patching)")
+                }
+            }
+        } catch { $null = $_ }
+    }
+
+    return [PSCustomObject]@{
+        ConfigsScanned = $configFiles.Count
+        StaticKeyFiles = @($staticHits)
+    }
+}
+
+#endregion
+
+#region Demo Data Generator
+
+function Get-DemoAuditResult {
+    param([scriptblock]$ProgressCallback)
+    if ($ProgressCallback) {
+        & $ProgressCallback 20 'Demo Mode: Simulating Step 1 (Server & IIS Identification)...'
+        Start-Sleep -Milliseconds 120
+        & $ProgressCallback 55 'Demo Mode: Simulating Step 2 (Compromise, Event 4688/Sysmon & MachineKey Triage)...'
+        Start-Sleep -Milliseconds 120
+        & $ProgressCallback 85 'Demo Mode: Simulating Step 3 (Dual-CVE Patch & Reboot Verification)...'
+        Start-Sleep -Milliseconds 120
+    }
+
+    $now = Get-Date
+    $checks = @(
+        [PSCustomObject]@{ Step='Step 1'; Name='Server & OS Info'; Status='INFO'; Summary='WEB-PROD-01 (DEMO) | 10.20.30.45 | Server 2022 (Build 20348) | .NET 4.8.1'; Details=@('Simulated Windows Server 2022 Datacenter host for safe preview.') }
+        [PSCustomObject]@{ Step='Step 1'; Name='IIS Service (W3SVC)'; Status='WARN'; Summary='Status: Running (StartMode: Automatic)'; Details=@('IIS is active. Full compromise triage executed.') }
+        [PSCustomObject]@{ Step='Step 2'; Name='Defender History (>= 2 Dec)'; Status='PASS'; Summary='No Defender detections since 2 Dec 2026.'; Details=@() }
+        [PSCustomObject]@{ Step='Step 2'; Name='Web Folders (>= 8 Dec)'; Status='ALERT'; Summary='FOUND 1 recent .aspx/.ashx/.asmx file created/modified since 8 Dec!'; Details=@('C:\inetpub\wwwroot\portal\health_check.aspx | Created=2026-12-11 03:14 | Size=1842B (SIMULATED)') }
+        [PSCustomObject]@{ Step='Step 2'; Name='Temp / ProgramData / Public'; Status='PASS'; Summary='Clean (no svc.exe, winsvc.exe, p.ps1, s.b64, or o_* files found).'; Details=@() }
+        [PSCustomObject]@{ Step='Step 2'; Name='Scheduled Tasks'; Status='PASS'; Summary='Clean (no WinComponent, WinUpdate, or WinWatchdog tasks found).'; Details=@() }
+        [PSCustomObject]@{ Step='Step 2'; Name='IIS & HTTPERR Logs'; Status='WARN'; Summary='MATCHED 1 log file (IIS scanned: 14, HTTPERR scanned: 3). Exploit attempt observed.'; Details=@('C:\inetpub\logs\LogFiles\W3SVC1\u_ex261211.log (SIMULATED)') }
+        [PSCustomObject]@{ Step='Step 2'; Name='w3wp.exe Children (Live + 4688/Sysmon)'; Status='ALERT'; Summary='FOUND 1 historical spawn in Security 4688 / Sysmon!'; Details=@('[Sysmon 1] 2026-12-11 03:14:02 | Parent=w3wp.exe | Child=cmd.exe | Cmd=cmd.exe /c whoami (SIMULATED)') }
+        [PSCustomObject]@{ Step='Step 2'; Name='ASP.NET MachineKey Risk'; Status='WARN'; Summary='FOUND 1 config file with static machineKey (scanned 6 configs). Rotate keys if exposed!'; Details=@('C:\inetpub\wwwroot\portal\web.config (static validationKey, static decryptionKey — SIMULATED)') }
+        [PSCustomObject]@{ Step='Step 3'; Name='Required Dec 2026 Patches'; Status='WARN'; Summary='MISSING: .NET (KB5137284) & Windows (KB5143584)'; Details=@('Required: KB5137284 (.NET 4.8.1) + KB5143584 (Windows OOB)') }
+        [PSCustomObject]@{ Step='Verify'; Name='Restart & Pending Reboot'; Status='PASS'; Summary='No pending reboot. Last boot: 2026-11-18 04:00'; Details=@() }
+    )
+
+    $att = @(
+        "Server: WEB-PROD-01 (DEMO) | OS: Server 2022 | IIS (W3SVC): Running",
+        "Compromise Triage: ALERT - Escalated to Incident Response (2 host IoC categories, 1 log match, 1 static machineKey)",
+        "Patch Status: MISSING (KB5137284, KB5143584) - Patching HELD pending IR clearance",
+        "Last Reboot: 2026-11-18 04:00 | Pending Reboot: False"
+    ) -join "`r`n"
+
+    return [PSCustomObject]@{
+        ScanTime        = $now
+        IsDemo          = $true
+        IsAdmin         = (Test-IsAdministrator)
+        Hostname        = 'WEB-PROD-01-DEMO'
+        IPAddress       = '10.20.30.45'
+        OSVersion       = 'Microsoft Windows Server 2022 Datacenter (Build 20348) [DEMO]'
+        ServerCategory  = 'Server 2022'
+        DotNetVersion   = '4.8.1 (Release 533325)'
+        W3SVCStatus     = 'Running'
+        W3SVCStartMode  = 'Automatic'
+        IISInstalled    = $true
+        HostIoCCount    = 2
+        HostIoCSummary  = 'IIS Web Folders (1 simulated .aspx); w3wp.exe History (1 simulated Sysmon hit)'
+        LogMatchCount   = 1
+        StaticKeyCount  = 1
+        InstalledKBs    = ''
+        PatchesComplete = $false
+        PendingReboot   = $false
+        LastBoot        = '2026-11-18 04:00:00'
+        OverallStatus   = 'SUSPECTED_COMPROMISE'
+        OverallBanner   = '[DEMO] STOP! SUSPECTED COMPROMISE DETECTED - Escalate to Security/IR immediately. Do NOT restart, shut down, scan, patch, or delete files.'
+        AttestationText = $att
+        Checks          = $checks
+    }
+}
+
+#endregion
+
+#region Core Audit Engine
+
+function Invoke-NemesIISTriage {
+    param([scriptblock]$ProgressCallback)
+
+    if ($Demo) {
+        return Get-DemoAuditResult -ProgressCallback $ProgressCallback
+    }
+
+    function Write-ProgressUpdate {
+        param([int]$Percent, [string]$Message)
+        if ($ProgressCallback) { & $ProgressCallback $Percent $Message }
+    }
+
+    $scanTime = Get-Date
+    $isAdmin  = Test-IsAdministrator
+
+    $checks = New-Object System.Collections.Generic.List[PSCustomObject]
+    function Add-Check {
+        param([string]$Step, [string]$Name, [string]$Status, [string]$Summary, [string[]]$Details = @())
+        $checks.Add([PSCustomObject]@{
+            Step    = $Step
+            Name    = $Name
+            Status  = $Status
+            Summary = $Summary
+            Details = @($Details)
+        })
+    }
+
+    # --- STEP 1: System & IIS Identification ---
+    Write-ProgressUpdate 10 'Step 1: Identifying server, OS, .NET Framework & IIS (W3SVC)...'
+
+    $hostname   = $env:COMPUTERNAME
+    $os         = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $osCaption  = if ($os) { $os.Caption.Trim() } else { 'Unknown' }
+    $osBuild    = if ($os) { $os.BuildNumber } else { 'Unknown' }
+    $osVersion  = if ($os) { "$osCaption (Build $osBuild)" } else { 'Unknown' }
+    $lastBoot   = if ($os -and $os.LastBootUpTime) { $os.LastBootUpTime } else { $null }
+    $serverCat  = Get-ServerVersionCategory -Caption $osCaption -BuildNumber $osBuild
+    $dotNetInfo = Get-DotNetVersionInfo
+
+    $ips = @()
+    try {
+        $ips = @(Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.IPAddress } |
+            Where-Object { $_ -and $_ -match '^\d+\.\d+\.\d+\.\d+$' -and $_ -ne '127.0.0.1' } |
+            Select-Object -Unique)
+    } catch { $null = $_ }
+    $ipText = if ($ips.Count -gt 0) { $ips -join ', ' } else { 'Not detected' }
+
+    $w3svc = Get-Service -Name 'W3SVC' -ErrorAction SilentlyContinue
+    $w3svcStatus = 'Not listed'
+    $w3svcStart  = 'N/A'
+    if ($w3svc) {
+        $w3svcStatus = if ($w3svc.Status -eq 'Running') { 'Running' } else { 'Stopped' }
+        try {
+            $svcCim = Get-CimInstance -ClassName Win32_Service -Filter "Name='W3SVC'" -ErrorAction SilentlyContinue
+            if ($svcCim) { $w3svcStart = $svcCim.StartMode }
+        } catch { $null = $_ }
+    }
+    $iisInstalled = ($w3svcStatus -eq 'Running' -or $w3svcStatus -eq 'Stopped')
+
+    Add-Check -Step 'Step 1' -Name 'Server & OS Info' -Status $(if ($serverCat -eq 'Server 2012 or below') { 'WARN' } else { 'INFO' }) `
+        -Summary "$hostname | $ipText | $serverCat (Build $osBuild) | .NET $($dotNetInfo.VersionText)" `
+        -Details @(
+            "Hostname: $hostname",
+            "IPv4: $ipText",
+            "OS: $osVersion",
+            "Server Category: $serverCat",
+            ".NET Framework: $($dotNetInfo.VersionText)",
+            "Last Boot: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' })",
+            "Running as Administrator: $isAdmin"
+        )
+
+    Add-Check -Step 'Step 1' -Name 'IIS Service (W3SVC)' -Status $(if ($iisInstalled) { 'WARN' } else { 'PASS' }) `
+        -Summary "Status: $w3svcStatus (StartMode: $w3svcStart)" `
+        -Details @(
+            if ($iisInstalled) {
+                'IIS is installed (treat Stopped the same as Running). Executing full compromise triage before patching.'
+            } else {
+                'W3SVC not listed. Compromise triage skipped; patching is still recommended because the vulnerable .NET component exists on Windows.'
+            }
+        )
+
+    # --- STEP 2: Compromise & MachineKey Triage ---
+    $hostIoCFounds  = New-Object System.Collections.Generic.List[string]
+    $logMatchCount  = 0
+    $staticKeyCount = 0
+
+    if (-not $iisInstalled) {
+        Write-ProgressUpdate 55 'Step 2: IIS not installed - skipping compromise checks...'
+        Add-Check -Step 'Step 2' -Name 'Compromise Triage' -Status 'SKIP' `
+            -Summary 'Skipped (World Wide Web Publishing Service is not listed)' `
+            -Details @('IIS is not installed on this host. Proceed to Step 3 patch verification.')
+    } else {
+        # 2.1 Windows Defender Protection History
+        Write-ProgressUpdate 20 'Step 2.1: Checking Windows Defender Protection History (since 2 Dec 2026)...'
+        $defCutoff   = $IoCConfig.DefenderCutoffDate
+        $defFindings = New-Object System.Collections.Generic.List[string]
+        $defNote     = ''
+        try {
+            if (Get-Command Get-MpThreatDetection -ErrorAction SilentlyContinue) {
+                $dets = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object {
+                    ($_.InitialDetectionTime -and $_.InitialDetectionTime -ge $defCutoff) -or
+                    ($_.LastThreatStatusChangeTime -and $_.LastThreatStatusChangeTime -ge $defCutoff)
+                })
+                foreach ($d in $dets) {
+                    $res = if ($d.Resources) { ($d.Resources -join '; ') } else { 'N/A' }
+                    $defFindings.Add("[MpThreat] Time=$($d.InitialDetectionTime) | ThreatID=$($d.ThreatID) | Process=$($d.ProcessName) | Resources=$res")
+                }
+            } else {
+                $defNote = 'Get-MpThreatDetection unavailable; checked Defender Event Log.'
+            }
+        } catch {
+            $defNote = "Get-MpThreatDetection unavailable ($($_.Exception.Message)); checked Defender Event Log."
+        }
+
+        try {
+            $evts = @(Get-WinEvent -FilterHashtable @{
+                LogName   = 'Microsoft-Windows-Windows Defender/Operational'
+                Id        = @(1006, 1007, 1116, 1117)
+                StartTime = $defCutoff
+            } -ErrorAction SilentlyContinue)
+            foreach ($e in $evts) {
+                $firstLine = ($e.Message -split "`r?`n")[0]
+                $defFindings.Add("[Event $($e.Id)] $($e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | $firstLine")
+            }
+        } catch { $null = $_ }
+
+        if ($defFindings.Count -gt 0) {
+            $hostIoCFounds.Add("Windows Defender ($($defFindings.Count) detection(s) since 2 Dec)")
+            Add-Check -Step 'Step 2' -Name 'Defender History (>= 2 Dec)' -Status 'ALERT' `
+                -Summary "FOUND $($defFindings.Count) detection(s) since 2 Dec 2026!" -Details @($defFindings)
+        } else {
+            Add-Check -Step 'Step 2' -Name 'Defender History (>= 2 Dec)' -Status 'PASS' `
+                -Summary "No Defender detections since 2 Dec 2026. $defNote".Trim()
+        }
+
+        # 2.2 Web Folders
+        Write-ProgressUpdate 30 'Step 2.2: Checking IIS web folders for recent .aspx/.ashx/.asmx (>= 8 Dec)...'
+        $webCutoff   = $IoCConfig.WebshellCutoffDate
+        $iisDirs     = Get-IISDirectories
+        $webFindings = New-Object System.Collections.Generic.List[string]
+        foreach ($root in $iisDirs.WebRoots) {
+            try {
+                Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+                    ($IoCConfig.WebshellExtensions -contains $_.Extension.ToLower()) -and
+                    ($_.CreationTime -ge $webCutoff -or $_.LastWriteTime -ge $webCutoff)
+                } | ForEach-Object {
+                    $webFindings.Add("$($_.FullName) | Created=$($_.CreationTime.ToString('yyyy-MM-dd HH:mm')) | Modified=$($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) | Size=$($_.Length)B")
+                }
+            } catch { $null = $_ }
+        }
+
+        if ($webFindings.Count -gt 0) {
+            $hostIoCFounds.Add("IIS Web Folders ($($webFindings.Count) recent .aspx/.ashx/.asmx file(s))")
+            Add-Check -Step 'Step 2' -Name 'Web Folders (>= 8 Dec)' -Status 'ALERT' `
+                -Summary "FOUND $($webFindings.Count) .aspx/.ashx/.asmx file(s) created/modified since 8 Dec!" `
+                -Details (@("Scanned: $($iisDirs.WebRoots -join '; ')") + @($webFindings))
+        } else {
+            Add-Check -Step 'Step 2' -Name 'Web Folders (>= 8 Dec)' -Status 'PASS' `
+                -Summary "Clean across $($iisDirs.WebRoots.Count) IIS web folder(s)." `
+                -Details @("Scanned: $($iisDirs.WebRoots -join '; ')")
+        }
+
+        # 2.3 Temp, ProgramData & Users\Public (top-level + 1 level deep for common drops)
+        Write-ProgressUpdate 40 'Step 2.3: Checking Temp, ProgramData & Users\Public for IoC files...'
+        $tempFindings = New-Object System.Collections.Generic.List[string]
+        foreach ($td in $IoCConfig.TempDirectories) {
+            if (-not (Test-Path $td)) { continue }
+            $dirsToCheck = @($td)
+            try {
+                $subDirs = @(Get-ChildItem -Path $td -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+                if ($subDirs.Count -gt 0) { $dirsToCheck += $subDirs }
+            } catch { $null = $_ }
+            foreach ($d in $dirsToCheck) {
+                try {
+                    Get-ChildItem -Path $d -File -ErrorAction SilentlyContinue | Where-Object {
+                        ($IoCConfig.TempExactFilenames -contains $_.Name.ToLower()) -or
+                        ($_.Name -match $IoCConfig.TempPrefixRegex)
+                    } | ForEach-Object {
+                        $tempFindings.Add("$($_.FullName) | Modified=$($_.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) | Size=$($_.Length)B")
+                    }
+                } catch { $null = $_ }
+            }
+        }
+
+        if ($tempFindings.Count -gt 0) {
+            $hostIoCFounds.Add("Temp/ProgramData/Public ($($tempFindings.Count) suspicious file(s))")
+            Add-Check -Step 'Step 2' -Name 'Temp / ProgramData / Public' -Status 'ALERT' `
+                -Summary "FOUND $($tempFindings.Count) matching IoC file(s)!" -Details @($tempFindings)
+        } else {
+            Add-Check -Step 'Step 2' -Name 'Temp / ProgramData / Public' -Status 'PASS' `
+                -Summary 'Clean (no svc.exe, winsvc.exe, p.ps1, s.b64, or o_* files found).'
+        }
+
+        # 2.4 Scheduled Tasks
+        Write-ProgressUpdate 50 'Step 2.4: Checking Scheduled Tasks (WinComponent, WinUpdate, WinWatchdog)...'
+        $taskFindings = New-Object System.Collections.Generic.List[string]
+        try {
+            Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+                $tn = $_.TaskName
+                foreach ($bt in $IoCConfig.SuspiciousTasks) {
+                    if ($tn -like "*$bt*") { return $true }
+                }
+                return $false
+            } | ForEach-Object {
+                $taskFindings.Add("$($_.TaskPath)$($_.TaskName) | State=$($_.State)")
+            }
+        } catch { $null = $_ }
+
+        if ($taskFindings.Count -gt 0) {
+            $hostIoCFounds.Add("Scheduled Tasks ($($taskFindings.Count) suspicious task(s))")
+            Add-Check -Step 'Step 2' -Name 'Scheduled Tasks' -Status 'ALERT' `
+                -Summary "FOUND $($taskFindings.Count) suspicious scheduled task(s)!" -Details @($taskFindings)
+        } else {
+            Add-Check -Step 'Step 2' -Name 'Scheduled Tasks' -Status 'PASS' `
+                -Summary 'Clean (no WinComponent, WinUpdate, or WinWatchdog tasks found).'
+        }
+
+        # 2.5 IIS & HTTPERR Logs
+        Write-ProgressUpdate 60 'Step 2.5: Scanning IIS & HTTPERR logs for NemesIIS exploit strings...'
+        $iisLogScan  = Search-LogsForPatterns -Directories $iisDirs.LogDirs -Patterns $IoCConfig.LogExploitPatterns
+        $httperrScan = Search-LogsForPatterns -Directories @("$env:SystemRoot\System32\LogFiles\HTTPERR") -Patterns $IoCConfig.LogExploitPatterns
+        $allMatchedLogs = @($iisLogScan.MatchedFiles) + @($httperrScan.MatchedFiles)
+        $logMatchCount  = $allMatchedLogs.Count
+
+        if ($logMatchCount -gt 0) {
+            Add-Check -Step 'Step 2' -Name 'IIS & HTTPERR Logs' -Status 'WARN' `
+                -Summary "MATCHED $logMatchCount log file(s) (IIS scanned: $($iisLogScan.FilesScanned), HTTPERR scanned: $($httperrScan.FilesScanned)). Indicates exploit attempt; verify host IoCs." `
+                -Details $allMatchedLogs
+        } else {
+            Add-Check -Step 'Step 2' -Name 'IIS & HTTPERR Logs' -Status 'PASS' `
+                -Summary "No exploit patterns found (IIS logs: $($iisLogScan.FilesScanned), HTTPERR logs: $($httperrScan.FilesScanned))."
+        }
+
+        # 2.6 Live + Historical (Security 4688 / Sysmon 1) w3wp.exe Child Processes
+        Write-ProgressUpdate 70 'Step 2.6: Checking live & historical (4688 / Sysmon 1) w3wp.exe child processes...'
+        $procFindings = New-Object System.Collections.Generic.List[string]
+        try {
+            $allProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+            $procById = @{}
+            foreach ($pr in $allProcs) { $procById[[int]$pr.ProcessId] = $pr }
+
+            foreach ($pr in $allProcs) {
+                if ($pr.Name -and ($IoCConfig.SuspiciousW3wpChilds -contains $pr.Name.ToLower())) {
+                    $parent = $procById[[int]$pr.ParentProcessId]
+                    if ($parent -and $parent.Name -and ($parent.Name.ToLower() -eq 'w3wp.exe')) {
+                        $procFindings.Add("[LIVE] Child=$($pr.Name) (PID $($pr.ProcessId)) | Parent=w3wp.exe (PID $($pr.ParentProcessId)) | Created=$($pr.CreationDate) | Cmd=$($pr.CommandLine)")
+                    }
+                }
+            }
+        } catch { $null = $_ }
+
+        $histProcs = Find-HistoricalW3wpSpawns -CutoffDate $IoCConfig.ProcessLogCutoffDate -SuspiciousChildren $IoCConfig.SuspiciousW3wpChilds
+        foreach ($h in $histProcs.Hits) { $procFindings.Add($h) }
+
+        if ($procFindings.Count -gt 0) {
+            $hostIoCFounds.Add("w3wp.exe Child Processes ($($procFindings.Count) live/historical hit(s))")
+            Add-Check -Step 'Step 2' -Name 'w3wp.exe Children (Live + 4688/Sysmon)' -Status 'ALERT' `
+                -Summary "FOUND $($procFindings.Count) suspicious w3wp.exe child process event(s)!" `
+                -Details (@("Sources: $($histProcs.SourcesChecked -join '; ')") + @($procFindings))
+        } else {
+            Add-Check -Step 'Step 2' -Name 'w3wp.exe Children (Live + 4688/Sysmon)' -Status 'PASS' `
+                -Summary "No suspicious w3wp.exe child processes found (Live + $($histProcs.SourcesChecked -join ', '))."
+        }
+
+        # 2.7 ASP.NET Static MachineKey Exposure Check
+        Write-ProgressUpdate 78 'Step 2.7: Checking web.config / machine.config for static ASP.NET machineKey...'
+        $mkCheck = Find-StaticAspNetMachineKeys -WebRoots $iisDirs.WebRoots
+        $staticKeyCount = $mkCheck.StaticKeyFiles.Count
+        if ($staticKeyCount -gt 0) {
+            Add-Check -Step 'Step 2' -Name 'ASP.NET MachineKey Risk' -Status 'WARN' `
+                -Summary "FOUND $staticKeyCount config(s) with static machineKey (scanned $($mkCheck.ConfigsScanned)). Rotate keys if exposed pre-patch!" `
+                -Details $mkCheck.StaticKeyFiles
+        } else {
+            Add-Check -Step 'Step 2' -Name 'ASP.NET MachineKey Risk' -Status 'PASS' `
+                -Summary "No static hardcoded machineKey found (scanned $($mkCheck.ConfigsScanned) config file(s))."
+        }
+    }
+
+    # --- STEP 3: Dual-CVE Patch & Reboot Verification ---
+    Write-ProgressUpdate 88 'Step 3: Checking required December 2026 .NET + Windows OOB KBs & pending reboot...'
+    $reqKBs    = Get-RequiredKBs -ServerCategory $serverCat -DotNetTag $dotNetInfo.MajorTag
+    $installed = Get-InstalledKBMap
+    $reboot    = Test-PendingReboot
+
+    $foundDotNet = @($reqKBs.DotNetKBs | Where-Object { $installed.ContainsKey($_) })
+    $foundWin    = @($reqKBs.WindowsKBs | Where-Object { $installed.ContainsKey($_) })
+
+    $dotNetOk = ($foundDotNet.Count -gt 0)
+    $winOk    = ($foundWin.Count -gt 0)
+    $supersededNote = ''
+
+    if ($reqKBs.AllowSupersede -and $winOk -and (-not $dotNetOk)) {
+        $dotNetOk = $true
+        $supersededNote = ' (KB5134786 superseded by KB5143581)'
+    }
+
+    $installedTargetKBs = @($foundDotNet + $foundWin | Select-Object -Unique)
+
+    if (-not $reqKBs.Supported) {
+        Add-Check -Step 'Step 3' -Name 'Required Dec 2026 Patches' -Status 'WARN' `
+            -Summary $reqKBs.Note -Details @("Server Category: $serverCat", $reqKBs.Note)
+    } elseif ($dotNetOk -and $winOk) {
+        Add-Check -Step 'Step 3' -Name 'Required Dec 2026 Patches' -Status 'PASS' `
+            -Summary "INSTALLED: $($installedTargetKBs -join ', ')$supersededNote" `
+            -Details @($reqKBs.Note, "Detected KBs: $($installedTargetKBs -join ', ')$supersededNote")
+    } else {
+        $missingParts = @()
+        if (-not $dotNetOk) { $missingParts += ".NET ($($reqKBs.DotNetKBs -join ' or '))" }
+        if (-not $winOk)    { $missingParts += "Windows OOB ($($reqKBs.WindowsKBs -join ', '))" }
+        Add-Check -Step 'Step 3' -Name 'Required Dec 2026 Patches' -Status 'WARN' `
+            -Summary "MISSING: $($missingParts -join ' & ')" `
+            -Details @(
+                $reqKBs.Note,
+                "Detected: $(if ($installedTargetKBs.Count -gt 0) { $installedTargetKBs -join ', ' } else { 'None of the required Dec 2026 KBs' })",
+                "Missing: $($missingParts -join '; ')"
+            )
+    }
+
+    Add-Check -Step 'Verify' -Name 'Restart & Pending Reboot' -Status $(if ($reboot.IsPending) { 'WARN' } else { 'PASS' }) `
+        -Summary $(if ($reboot.IsPending) { "Pending reboot detected: $($reboot.Reasons -join ', ')" } else { "No pending reboot. Last boot: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm') } else { 'Unknown' })" }) `
+        -Details @(
+            "Last Boot Time: $(if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' })",
+            "Pending Reboot: $($reboot.IsPending)",
+            $(if ($reboot.IsPending) { "Reasons: $($reboot.Reasons -join ', ')" } else { 'No pending reboot flags found.' })
+        )
+
+    # --- Overall Verdict ---
+    $overallStatus = 'COMPLIANT'
+    $overallBanner = 'CLEAN & PATCHED - Host IoCs clean, required December 2026 KBs installed, no pending reboot.'
+    if ($hostIoCFounds.Count -gt 0) {
+        $overallStatus = 'SUSPECTED_COMPROMISE'
+        $overallBanner = 'STOP! SUSPECTED COMPROMISE DETECTED - Escalate to Security/IR immediately. Do NOT restart, shut down, disconnect, scan, patch, or delete anything.'
+    } elseif ($serverCat -eq 'Server 2012 or below') {
+        $overallStatus = 'AT_RISK_UNSUPPORTED'
+        $overallBanner = 'AT RISK - Windows Server 2012 or below has no official patch. Disable IIS if unused, or isolate/WAF-protect and escalate.'
+    } elseif (-not $reqKBs.Supported) {
+        $overallStatus = 'MANUAL_VERIFY_OS'
+        $overallBanner = "NON-SERVER OS ($serverCat) - Verify December 2026 patches manually."
+    } elseif ((-not $dotNetOk) -or (-not $winOk) -or $reboot.IsPending) {
+        $overallStatus = 'ACTION_REQUIRED'
+        $overallBanner = 'ACTION REQUIRED - Host IoCs clean, but patches are missing or a server restart is still required.'
+    } elseif ($logMatchCount -gt 0 -or $staticKeyCount -gt 0) {
+        $overallStatus = 'CLEAN_WITH_WARNINGS'
+        $overallBanner = 'PATCHED & HOST CLEAN (Review Warnings) - Check matched exploit attempt logs and/or rotate static ASP.NET machineKeys.'
+    }
+
+    # --- Generic Ticket Attestation Template ---
+    $triageSummary = if (-not $iisInstalled) {
+        'Skipped (IIS not installed)'
+    } elseif ($hostIoCFounds.Count -gt 0) {
+        "ESCALATED - $($hostIoCFounds.Count) host IoC category hit(s)"
+    } else {
+        "Host IoCs Clean (Log matches: $logMatchCount; Static machineKeys: $staticKeyCount)"
+    }
+    $patchSummary = if ($serverCat -eq 'Server 2012 or below') {
+        'At Risk - EOL OS (No official fix)'
+    } elseif (-not $reqKBs.Supported) {
+        'Verify Manually (Non-Server OS)'
+    } elseif ($dotNetOk -and $winOk) {
+        "Patched ($($installedTargetKBs -join ', ')$supersededNote)"
+    } else {
+        'Unpatched / Incomplete'
+    }
+    $bootPhrase = if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm') } else { 'Unknown' }
+
+    $attestationText = @(
+        "Server: $hostname ($ipText) | OS: $serverCat | IIS (W3SVC): $w3svcStatus",
+        "Compromise Triage: $triageSummary",
+        "Patch Verification (CVE-2026-142748 & CVE-2026-105519): $patchSummary",
+        "Last Reboot: $bootPhrase | Pending Reboot: $($reboot.IsPending) | Verdict: $overallStatus"
+    ) -join "`r`n"
+
+    Write-ProgressUpdate 95 $(if ($NoFileOutput) { 'Zero-disk-write mode enabled (-NoFileOutput): skipping report export.' } else { 'Exporting HTML report, JSON, and updating NemesIIS_Summary.csv...' })
+
+    return [PSCustomObject]@{
+        ScanTime        = $scanTime
+        IsDemo          = $false
+        IsAdmin         = $isAdmin
+        Hostname        = $hostname
+        IPAddress       = $ipText
+        OSVersion       = $osVersion
+        ServerCategory  = $serverCat
+        DotNetVersion   = $dotNetInfo.VersionText
+        W3SVCStatus     = $w3svcStatus
+        W3SVCStartMode  = $w3svcStart
+        IISInstalled    = $iisInstalled
+        HostIoCCount    = $hostIoCFounds.Count
+        HostIoCSummary  = ($hostIoCFounds -join '; ')
+        LogMatchCount   = $logMatchCount
+        StaticKeyCount  = $staticKeyCount
+        InstalledKBs    = ($installedTargetKBs -join '; ')
+        PatchesComplete = ($reqKBs.Supported -and $dotNetOk -and $winOk)
+        PendingReboot   = $reboot.IsPending
+        LastBoot        = if ($lastBoot) { $lastBoot.ToString('yyyy-MM-dd HH:mm:ss') } else { 'Unknown' }
+        OverallStatus   = $overallStatus
+        OverallBanner   = $overallBanner
+        AttestationText = $attestationText
+        Checks          = @($checks)
+    }
+}
+
+#endregion
+
+#region Reporting (HTML + CSV + JSON)
+
+function Export-TriageReports {
+    param(
+        [PSCustomObject]$Result,
+        [string]$TargetDir
+    )
+
+    if ($NoFileOutput) {
+        return [PSCustomObject]@{ HtmlPath = $null; JsonPath = $null; CsvPath = $null }
+    }
+
+    if (-not (Test-Path $TargetDir)) {
+        New-Item -Path $TargetDir -ItemType Directory -Force | Out-Null
+    }
+
+    $stamp    = $Result.ScanTime.ToString('yyyyMMdd_HHmmss')
+    $htmlPath = Join-Path $TargetDir "$($Result.Hostname)_NemesIIS_$stamp.html"
+    $jsonPath = Join-Path $TargetDir "$($Result.Hostname)_NemesIIS_$stamp.json"
+    $csvPath  = Join-Path $TargetDir 'NemesIIS_Summary.csv'
+
+    $bannerBg = switch ($Result.OverallStatus) {
+        'SUSPECTED_COMPROMISE' { '#dc2626' }
+        'AT_RISK_UNSUPPORTED'  { '#ea580c' }
+        'ACTION_REQUIRED'      { '#d97706' }
+        'MANUAL_VERIFY_OS'     { '#475569' }
+        'CLEAN_WITH_WARNINGS'  { '#2563eb' }
+        default                { '#16a34a' }
+    }
+
+    $rowsHtml = New-Object System.Text.StringBuilder
+    foreach ($c in $Result.Checks) {
+        $badgeColor = switch ($c.Status) {
+            'PASS'  { '#16a34a' }
+            'WARN'  { '#d97706' }
+            'ALERT' { '#dc2626' }
+            'SKIP'  { '#64748b' }
+            default { '#2563eb' }
+        }
+        $detailsHtml = ''
+        if ($c.Details -and $c.Details.Count -gt 0) {
+            $li = ($c.Details | ForEach-Object { "<li>$(ConvertTo-HtmlSafe $_)</li>" }) -join ''
+            $detailsHtml = "<ul class='details'>$li</ul>"
+        }
+        [void]$rowsHtml.AppendLine("<tr><td>$(ConvertTo-HtmlSafe $c.Step)</td><td><strong>$(ConvertTo-HtmlSafe $c.Name)</strong></td><td><span class='badge' style='background:$badgeColor'>$(ConvertTo-HtmlSafe $c.Status)</span></td><td>$(ConvertTo-HtmlSafe $c.Summary)$detailsHtml</td></tr>")
+    }
+
+    $html = @"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>NemesIIS-Triage Report - $(ConvertTo-HtmlSafe $Result.Hostname)</title>
+<style>
+  body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }
+  .wrap { max-width: 1080px; margin: 0 auto; background: #fff; border-radius: 12px; box-shadow: 0 4px 16px rgba(15,23,42,.08); overflow: hidden; }
+  .banner { background: $bannerBg; color: #fff; padding: 22px 28px; }
+  .banner h1 { margin: 0 0 6px 0; font-size: 21px; }
+  .banner p { margin: 0; font-size: 14px; opacity: .96; }
+  .content { padding: 24px 28px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 22px; }
+  .card { background: #f1f5f9; border-radius: 8px; padding: 12px 14px; }
+  .card .lbl { font-size: 11px; text-transform: uppercase; color: #475569; letter-spacing: .5px; }
+  .card .val { font-size: 14px; font-weight: 600; margin-top: 4px; word-break: break-word; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+  th, td { border-bottom: 1px solid #e2e8f0; padding: 10px 12px; text-align: left; vertical-align: top; }
+  th { background: #f8fafc; font-weight: 600; color: #334155; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 12px; color: #fff; font-size: 11px; font-weight: 700; }
+  ul.details { margin: 6px 0 0 0; padding-left: 18px; color: #334155; font-size: 12px; }
+  ul.details li { margin-bottom: 2px; word-break: break-all; }
+  .box { background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 8px; font-family: Consolas, monospace; font-size: 13px; white-space: pre-wrap; margin-top: 8px; }
+  h2 { font-size: 16px; margin: 22px 0 8px 0; border-bottom: 2px solid #e2e8f0; padding-bottom: 4px; }
+  .footer { font-size: 12px; color: #64748b; margin-top: 20px; text-align: right; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="banner">
+    <h1>NemesIIS-Triage Report (CVE-2026-142748 &amp; CVE-2026-105519)</h1>
+    <p><strong>$(ConvertTo-HtmlSafe $Result.OverallStatus)</strong> — $(ConvertTo-HtmlSafe $Result.OverallBanner)</p>
+  </div>
+  <div class="content">
+    <div class="grid">
+      <div class="card"><div class="lbl">Server Name</div><div class="val">$(ConvertTo-HtmlSafe $Result.Hostname)</div></div>
+      <div class="card"><div class="lbl">IP Address</div><div class="val">$(ConvertTo-HtmlSafe $Result.IPAddress)</div></div>
+      <div class="card"><div class="lbl">OS Version</div><div class="val">$(ConvertTo-HtmlSafe $Result.OSVersion)</div></div>
+      <div class="card"><div class="lbl">.NET Framework</div><div class="val">$(ConvertTo-HtmlSafe $Result.DotNetVersion)</div></div>
+      <div class="card"><div class="lbl">IIS (W3SVC)</div><div class="val">$(ConvertTo-HtmlSafe $Result.W3SVCStatus) ($(ConvertTo-HtmlSafe $Result.W3SVCStartMode))</div></div>
+      <div class="card"><div class="lbl">Scan Time</div><div class="val">$($Result.ScanTime.ToString('yyyy-MM-dd HH:mm:ss'))</div></div>
+    </div>
+
+    <h2>Triage &amp; Verification Results</h2>
+    <table>
+      <thead><tr><th style="width:70px">Step</th><th style="width:215px">Check</th><th style="width:75px">Status</th><th>Findings</th></tr></thead>
+      <tbody>
+        $($rowsHtml.ToString())
+      </tbody>
+    </table>
+
+    <h2>Ticket Attestation Summary (Copy &amp; Paste)</h2>
+    <div class="box">$(ConvertTo-HtmlSafe $Result.AttestationText)</div>
+
+    <div class="footer">Generated by NemesIIS-Triage v$ToolVersion (Forensics-Safe Read-Only) | Admin: $($Result.IsAdmin) | Demo: $($Result.IsDemo)</div>
+  </div>
+</div>
+</body>
+</html>
+"@
+
+    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($htmlPath, $html, $utf8Bom)
+    [System.IO.File]::WriteAllText($jsonPath, ($Result | ConvertTo-Json -Depth 5), $utf8Bom)
+
+    # CSV cells sanitized against Excel Formula Injection
+    $csvRow = [PSCustomObject]@{
+        ScanTime        = Protect-CsvCell $Result.ScanTime.ToString('yyyy-MM-dd HH:mm:ss')
+        Hostname        = Protect-CsvCell $Result.Hostname
+        IPAddress       = Protect-CsvCell $Result.IPAddress
+        ServerCategory  = Protect-CsvCell $Result.ServerCategory
+        OSVersion       = Protect-CsvCell $Result.OSVersion
+        DotNetVersion   = Protect-CsvCell $Result.DotNetVersion
+        W3SVCStatus     = Protect-CsvCell $Result.W3SVCStatus
+        OverallStatus   = Protect-CsvCell $Result.OverallStatus
+        HostIoCCount    = $Result.HostIoCCount
+        HostIoCSummary  = Protect-CsvCell $Result.HostIoCSummary
+        LogMatchCount   = $Result.LogMatchCount
+        StaticKeyCount  = $Result.StaticKeyCount
+        InstalledKBs    = Protect-CsvCell $Result.InstalledKBs
+        PatchesComplete = $Result.PatchesComplete
+        PendingReboot   = $Result.PendingReboot
+        LastBoot        = Protect-CsvCell $Result.LastBoot
+        IsDemo          = $Result.IsDemo
+        ReportFile      = Protect-CsvCell (Split-Path -Leaf $htmlPath)
+    }
+
+    $csvExists = Test-Path $csvPath
+    $csvLines  = @($csvRow | ConvertTo-Csv -NoTypeInformation)
+    if (-not $csvExists) {
+        [System.IO.File]::WriteAllLines($csvPath, $csvLines, $utf8Bom)
+    } else {
+        [System.IO.File]::AppendAllLines($csvPath, [string[]]@($csvLines[1]), $utf8Bom)
+    }
+
+    return [PSCustomObject]@{
+        HtmlPath = $htmlPath
+        JsonPath = $jsonPath
+        CsvPath  = $csvPath
+    }
+}
+
+#endregion
+
+#region Execution Entrypoint (Headless CLI or WinForms GUI)
+
+if ($Headless) {
+    $res = Invoke-NemesIISTriage -ProgressCallback { param($p, $m) Write-Host "[$p%] $m" }
+    $out = Export-TriageReports -Result $res -TargetDir $OutputDir
+    Write-Host "`n=== OVERALL: $($res.OverallStatus) ==="
+    Write-Host $res.OverallBanner
+    if (-not $NoFileOutput) {
+        Write-Host "`nHTML Report : $($out.HtmlPath)"
+        Write-Host "JSON Report : $($out.JsonPath)"
+        Write-Host "Summary CSV : $($out.CsvPath)"
+    } else {
+        Write-Host "`n[NoFileOutput] Zero disk writes performed."
+    }
+    Write-Host "`n--- Ticket Attestation ---"
+    Write-Host $res.AttestationText
+    exit 0
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "NemesIIS-Triage v$ToolVersion — CVE-2026-142748 & CVE-2026-105519 (Read-Only)"
+$form.Size = New-Object System.Drawing.Size(1000, 720)
+$form.MinimumSize = New-Object System.Drawing.Size(880, 620)
+$form.StartPosition = 'CenterScreen'
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$form.BackColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+
+$bannerPanel = New-Object System.Windows.Forms.Panel
+$bannerPanel.Dock = 'Top'
+$bannerPanel.Height = 76
+$bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+
+$lblTitle = New-Object System.Windows.Forms.Label
+$lblTitle.Text = "NemesIIS-Triage (CVE-2026-142748 & CVE-2026-105519)"
+$lblTitle.UseMnemonic = $false
+$lblTitle.ForeColor = [System.Drawing.Color]::White
+$lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+$lblTitle.AutoSize = $true
+$lblTitle.Location = New-Object System.Drawing.Point(16, 10)
+
+$lblBannerSub = New-Object System.Windows.Forms.Label
+$lblBannerSub.Text = "Starting forensics-safe read-only triage..."
+$lblBannerSub.UseMnemonic = $false
+$lblBannerSub.ForeColor = [System.Drawing.Color]::FromArgb(226, 232, 240)
+$lblBannerSub.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$lblBannerSub.AutoSize = $false
+$lblBannerSub.Size = New-Object System.Drawing.Size(950, 32)
+$lblBannerSub.Anchor = 'Top, Left, Right'
+$lblBannerSub.Location = New-Object System.Drawing.Point(16, 38)
+
+$bannerPanel.Controls.AddRange(@($lblTitle, $lblBannerSub))
+
+$progPanel = New-Object System.Windows.Forms.Panel
+$progPanel.Dock = 'Top'
+$progPanel.Height = 46
+
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Text = "Initializing..."
+$lblStatus.UseMnemonic = $false
+$lblStatus.Location = New-Object System.Drawing.Point(16, 4)
+$lblStatus.Size = New-Object System.Drawing.Size(940, 18)
+
+$progBar = New-Object System.Windows.Forms.ProgressBar
+$progBar.Location = New-Object System.Drawing.Point(16, 24)
+$progBar.Size = New-Object System.Drawing.Size(950, 16)
+$progBar.Anchor = 'Top, Left, Right'
+$progBar.Minimum = 0
+$progBar.Maximum = 100
+
+$progPanel.Controls.AddRange(@($lblStatus, $progBar))
+
+$btnPanel = New-Object System.Windows.Forms.Panel
+$btnPanel.Dock = 'Bottom'
+$btnPanel.Height = 52
+$btnPanel.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
+
+$btnCopy = New-Object System.Windows.Forms.Button
+$btnCopy.Text = "Copy Ticket Attestation"
+$btnCopy.Size = New-Object System.Drawing.Size(180, 32)
+$btnCopy.Location = New-Object System.Drawing.Point(16, 10)
+$btnCopy.Enabled = $false
+
+$btnOpenHtml = New-Object System.Windows.Forms.Button
+$btnOpenHtml.Text = "Open HTML Report"
+$btnOpenHtml.Size = New-Object System.Drawing.Size(145, 32)
+$btnOpenHtml.Location = New-Object System.Drawing.Point(206, 10)
+$btnOpenHtml.Enabled = $false
+
+$btnOpenDir = New-Object System.Windows.Forms.Button
+$btnOpenDir.Text = "Open Reports Folder (CSV/JSON)"
+$btnOpenDir.Size = New-Object System.Drawing.Size(210, 32)
+$btnOpenDir.Location = New-Object System.Drawing.Point(361, 10)
+$btnOpenDir.Enabled = $false
+
+$btnRerun = New-Object System.Windows.Forms.Button
+$btnRerun.Text = "Re-Run Triage"
+$btnRerun.Size = New-Object System.Drawing.Size(115, 32)
+$btnRerun.Location = New-Object System.Drawing.Point(581, 10)
+$btnRerun.Enabled = $false
+
+$btnPanel.Controls.AddRange(@($btnCopy, $btnOpenHtml, $btnOpenDir, $btnRerun))
+
+$attPanel = New-Object System.Windows.Forms.Panel
+$attPanel.Dock = 'Bottom'
+$attPanel.Height = 148
+$attPanel.Padding = New-Object System.Windows.Forms.Padding(16, 4, 16, 8)
+
+$lblAtt = New-Object System.Windows.Forms.Label
+$lblAtt.Text = "Ticket Attestation Summary (Ready to Copy & Paste):"
+$lblAtt.UseMnemonic = $false
+$lblAtt.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+$lblAtt.Dock = 'Top'
+$lblAtt.Height = 22
+
+$txtAtt = New-Object System.Windows.Forms.TextBox
+$txtAtt.Multiline = $true
+$txtAtt.ReadOnly = $true
+$txtAtt.ScrollBars = 'Vertical'
+$txtAtt.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+$txtAtt.BackColor = [System.Drawing.Color]::White
+$txtAtt.Dock = 'Fill'
+
+$attPanel.Controls.Add($txtAtt)
+$attPanel.Controls.Add($lblAtt)
+
+$listPanel = New-Object System.Windows.Forms.Panel
+$listPanel.Dock = 'Fill'
+$listPanel.Padding = New-Object System.Windows.Forms.Padding(16, 4, 16, 8)
+
+$lv = New-Object System.Windows.Forms.ListView
+$lv.View = 'Details'
+$lv.FullRowSelect = $true
+$lv.GridLines = $true
+$lv.Dock = 'Fill'
+[void]$lv.Columns.Add('Step', 65)
+[void]$lv.Columns.Add('Check', 225)
+[void]$lv.Columns.Add('Status', 75)
+[void]$lv.Columns.Add('Findings Summary', 580)
+
+$listPanel.Controls.Add($lv)
+
+$form.Controls.Add($listPanel)
+$form.Controls.Add($attPanel)
+$form.Controls.Add($btnPanel)
+$form.Controls.Add($progPanel)
+$form.Controls.Add($bannerPanel)
+
+$script:LatestResult = $null
+$script:LatestOutput = $null
+
+$runScanAction = {
+    $btnCopy.Enabled = $false
+    $btnOpenHtml.Enabled = $false
+    $btnOpenDir.Enabled = $false
+    $btnRerun.Enabled = $false
+    $lv.Items.Clear()
+    $txtAtt.Text = 'Running triage...'
+    $bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+    $lblBannerSub.Text = 'Scanning server... please wait.'
+    [System.Windows.Forms.Application]::DoEvents()
+
+    $cb = {
+        param($pct, $msg)
+        $progBar.Value = [Math]::Min(100, [Math]::Max(0, $pct))
+        $lblStatus.Text = $msg
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
+    try {
+        $script:LatestResult = Invoke-NemesIISTriage -ProgressCallback $cb
+        $script:LatestOutput = Export-TriageReports -Result $script:LatestResult -TargetDir $OutputDir
+
+        foreach ($c in $script:LatestResult.Checks) {
+            $item = New-Object System.Windows.Forms.ListViewItem($c.Step)
+            [void]$item.SubItems.Add($c.Name)
+            [void]$item.SubItems.Add($c.Status)
+            [void]$item.SubItems.Add($c.Summary)
+            switch ($c.Status) {
+                'ALERT' { $item.BackColor = [System.Drawing.Color]::FromArgb(254, 226, 226); $item.ForeColor = [System.Drawing.Color]::FromArgb(153, 27, 27) }
+                'WARN'  { $item.BackColor = [System.Drawing.Color]::FromArgb(254, 243, 199); $item.ForeColor = [System.Drawing.Color]::FromArgb(146, 64, 14) }
+                'PASS'  { $item.BackColor = [System.Drawing.Color]::FromArgb(220, 252, 231); $item.ForeColor = [System.Drawing.Color]::FromArgb(22, 101, 52) }
+                'SKIP'  { $item.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139) }
+            }
+            [void]$lv.Items.Add($item)
+        }
+
+        $bannerPanel.BackColor = switch ($script:LatestResult.OverallStatus) {
+            'SUSPECTED_COMPROMISE' { [System.Drawing.Color]::FromArgb(220, 38, 38) }
+            'AT_RISK_UNSUPPORTED'  { [System.Drawing.Color]::FromArgb(234, 88, 12) }
+            'ACTION_REQUIRED'      { [System.Drawing.Color]::FromArgb(217, 119, 6) }
+            'MANUAL_VERIFY_OS'     { [System.Drawing.Color]::FromArgb(71, 85, 105) }
+            'CLEAN_WITH_WARNINGS'  { [System.Drawing.Color]::FromArgb(37, 99, 235) }
+            default                { [System.Drawing.Color]::FromArgb(22, 163, 74) }
+        }
+        $lblBannerSub.Text = "$($script:LatestResult.OverallStatus) — $($script:LatestResult.OverallBanner)"
+        $txtAtt.Text = $script:LatestResult.AttestationText
+
+        $progBar.Value = 100
+        $lblStatus.Text = if ($NoFileOutput) {
+            'Done! Zero-disk-write mode (-NoFileOutput): no files written.'
+        } else {
+            "Done! HTML/JSON saved & CSV updated in: $OutputDir"
+        }
+
+        $btnCopy.Enabled = $true
+        $btnOpenHtml.Enabled = (-not $NoFileOutput)
+        $btnOpenDir.Enabled  = (-not $NoFileOutput)
+        $btnRerun.Enabled    = $true
+    } catch {
+        $bannerPanel.BackColor = [System.Drawing.Color]::FromArgb(220, 38, 38)
+        $lblBannerSub.Text = "Error during triage: $($_.Exception.Message)"
+        $lblStatus.Text = "Failed."
+        $btnRerun.Enabled = $true
+    }
+}
+
+$btnCopy.Add_Click({
+    if ($txtAtt.Text) {
+        [System.Windows.Forms.Clipboard]::SetText($txtAtt.Text)
+        $lblStatus.Text = 'Copied Ticket Attestation text to clipboard!'
+    }
+})
+
+$btnOpenHtml.Add_Click({
+    if ($script:LatestOutput -and $script:LatestOutput.HtmlPath -and (Test-Path $script:LatestOutput.HtmlPath)) {
+        Start-Process $script:LatestOutput.HtmlPath
+    }
+})
+
+$btnOpenDir.Add_Click({
+    if (Test-Path $OutputDir) {
+        Start-Process 'explorer.exe' $OutputDir
+    }
+})
+
+$btnRerun.Add_Click($runScanAction)
+
+$form.Add_Shown({
+    $form.Activate()
+    & $runScanAction
+})
+
+[void]$form.ShowDialog()
+
+#endregion
