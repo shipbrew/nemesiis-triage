@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
-$ToolVersion = '1.5.0'
+$ToolVersion = '1.5.1'
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 if (-not $OutputDir)  { $OutputDir  = Join-Path $ScriptDir 'Reports' }
@@ -2327,7 +2327,11 @@ $instTimer.Add_Tick({
                 Restart-Computer -Force
                 return
             } else {
-                & $runScanAction
+                $lblStatus.Text       = "Patch installed ($($ir.Installed -join ', ')) — restart deferred. Reboot during maintenance window, then click 'Re-Run Triage' to verify."
+                $btnInstall.Enabled   = $false
+                $btnInstall.Text      = 'Restart Pending'
+                $btnInstall.BackColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+                $btnInstall.ForeColor = [System.Drawing.Color]::White
                 return
             }
         } elseif ($summaryLines.Count -gt 0) {

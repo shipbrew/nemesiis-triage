@@ -11,7 +11,7 @@
 
 ---
 
-## 📸 Screenshots & Workflow at a Glance (`v1.4.0`)
+## 📸 Screenshots & Workflow at a Glance
 
 ### 1. Action Required — Host IoCs Clean, Selectable Patch Folder & 1-Click Installer Unlocked
 *Pick from preset local/temp paths, click **Browse...**, or paste any UNC share (`\\FileServer\Share\Patches`) directly in the Patch Folder bar.*
@@ -62,7 +62,7 @@
 flowchart TD
     A["Launch NemesIIS-Triage (Strictly Read-Only)"] --> B["Step 1: OS, .NET, System.Web.dll & IIS / Web-Asp-Net*"]
     B --> C{"IIS (W3SVC) Installed?"}
-    C -- No --> E["Step 3: Dual-CVE Patch & Pending Reboot Check"]
+    C -- No --> E["Step 3: Triple-CVE Patch, IIS2Bleed & Boot Check"]
     C -- Yes --> D["Step 2: 8-Point Compromise & Persistence Triage\n(Defender, Webshells/Mallox, FleetAgent SHA-256, Tasks,\nIIS/HTTPERR Logs, w3wp 4688/Sysmon, machineKey, Run/4720)"]
     D --> E
     E --> F{"Host IoCs > 0?"}
