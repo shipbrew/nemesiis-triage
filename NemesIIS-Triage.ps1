@@ -635,15 +635,16 @@ function Get-DemoAuditResult {
 
     $now = Get-Date
     $checks = @(
-        [PSCustomObject]@{ Step='Step 1'; Name='Server & OS Info'; Status='INFO'; Summary='WEB-PROD-01 (DEMO) | 10.20.30.45 | Server 2022 (Build 20348) | .NET 4.8.1'; Details=@('Simulated Windows Server 2022 Datacenter host for safe preview.') }
-        [PSCustomObject]@{ Step='Step 1'; Name='IIS Service (W3SVC)'; Status='WARN'; Summary='Status: Running (StartMode: Automatic)'; Details=@('IIS is active. Full compromise triage executed.') }
+        [PSCustomObject]@{ Step='Step 1'; Name='Server & OS Info'; Status='INFO'; Summary='WEB-PROD-01 (DEMO) | 10.20.30.45 | Server 2022 (Build 20348) | .NET 4.8.1'; Details=@('Simulated Windows Server 2022 Datacenter host for safe preview.', 'System.Web.dll: Framework64\v4.0.30319\System.Web.dll -> 4.8.9282.0') }
+        [PSCustomObject]@{ Step='Step 1'; Name='IIS & ASP.NET (W3SVC)'; Status='WARN'; Summary='W3SVC: Running (Automatic) | ASP.NET Features: Web-Asp-Net45'; Details=@('IIS is active with Classic ASP.NET (Web-Asp-Net45). Full compromise triage executed.') }
         [PSCustomObject]@{ Step='Step 2'; Name='Defender History (>= 2 Dec)'; Status='PASS'; Summary='No Defender detections since 2 Dec 2026.'; Details=@() }
-        [PSCustomObject]@{ Step='Step 2'; Name='Web Folders (>= 8 Dec)'; Status='ALERT'; Summary='FOUND 1 recent .aspx/.ashx/.asmx file created/modified since 8 Dec!'; Details=@('C:\inetpub\wwwroot\portal\health_check.aspx | Created=2026-12-11 03:14 | Size=1842B (SIMULATED)') }
-        [PSCustomObject]@{ Step='Step 2'; Name='Temp / ProgramData / Public'; Status='PASS'; Summary='Clean (no svc.exe, winsvc.exe, p.ps1, s.b64, or o_* files found).'; Details=@() }
+        [PSCustomObject]@{ Step='Step 2'; Name='Web Folders (>= 8 Dec)'; Status='ALERT'; Summary='FOUND 1 suspicious webshell/ransomware file(s)!'; Details=@('C:\inetpub\wwwroot\portal\health_check.aspx | Created=2026-12-11 03:14 | Size=1842B (SIMULATED)') }
+        [PSCustomObject]@{ Step='Step 2'; Name='Temp / ProgramData / Public'; Status='PASS'; Summary='Clean (no FleetAgent/AVKiller/o_* drops or .sorry/.rox files found).'; Details=@() }
         [PSCustomObject]@{ Step='Step 2'; Name='Scheduled Tasks'; Status='PASS'; Summary='Clean (no WinComponent, WinUpdate, or WinWatchdog tasks found).'; Details=@() }
         [PSCustomObject]@{ Step='Step 2'; Name='IIS & HTTPERR Logs'; Status='WARN'; Summary='MATCHED 1 log file (IIS scanned: 14, HTTPERR scanned: 3). Exploit attempt observed.'; Details=@('C:\inetpub\logs\LogFiles\W3SVC1\u_ex261211.log (SIMULATED)') }
         [PSCustomObject]@{ Step='Step 2'; Name='w3wp.exe Children (Live + 4688/Sysmon)'; Status='ALERT'; Summary='FOUND 1 historical spawn in Security 4688 / Sysmon!'; Details=@('[Sysmon 1] 2026-12-11 03:14:02 | Parent=w3wp.exe | Child=cmd.exe | Cmd=cmd.exe /c whoami (SIMULATED)') }
         [PSCustomObject]@{ Step='Step 2'; Name='ASP.NET MachineKey Risk'; Status='WARN'; Summary='FOUND 1 config file with static machineKey (scanned 6 configs). Rotate keys if exposed!'; Details=@('C:\inetpub\wwwroot\portal\web.config (static validationKey, static decryptionKey — SIMULATED)') }
+        [PSCustomObject]@{ Step='Step 2'; Name='Persistence (Run & 4720/4732)'; Status='PASS'; Summary='Clean (no suspicious Run keys or unauthorized local admin additions since 8 Dec).'; Details=@() }
         [PSCustomObject]@{ Step='Step 3'; Name='Required Dec 2026 Patches'; Status='WARN'; Summary='MISSING: .NET (KB5137284) & Windows (KB5143584)'; Details=@('Required: KB5137284 (.NET 4.8.1) + KB5143584 (Windows OOB)') }
         [PSCustomObject]@{ Step='Verify'; Name='Restart & Pending Reboot'; Status='PASS'; Summary='No pending reboot. Last boot: 2026-11-18 04:00'; Details=@() }
     )

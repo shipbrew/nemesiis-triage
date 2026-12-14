@@ -10,12 +10,17 @@
 
 ---
 
-## 📸 Screenshots & Workflow Preview
+## 📸 Screenshots & Workflow at a Glance (`v1.3.0`)
 
 ### 1. Action Required — Host IoCs Clean, 1-Click Patch Installer Unlocked
 ![NemesIIS-Triage Action Required GUI](docs/gui-action-required.png)
 
-### 2. Suspected Compromise — Forensics-Safe Hard Gate (`Install Locked`)
+### 2. Post-Install Restart Prompt — Safe After-Hours Deferral (`No` by Default)
+*Never force-reboots during business hours. Administrators can safely choose **No** to defer the restart until after everyone has left.*
+
+![Post-Install Restart Deferral Prompt](docs/restart-prompt-demo.png)
+
+### 3. Suspected Compromise — Forensics-Safe Hard Gate (`Install Locked`)
 ![NemesIIS-Triage Suspected Compromise GUI](docs/gui-demo.png)
 
 <details>
@@ -26,7 +31,7 @@
 </details>
 
 <details>
-<summary><strong>📄 Click to view full exported HTML Triage Report screenshot</strong></summary>
+<summary><strong>📄 Click to view full exported HTML Triage Report screenshot (all 12 checks)</strong></summary>
 
 ![NemesIIS-Triage HTML Report](docs/html-report-demo.png)
 
